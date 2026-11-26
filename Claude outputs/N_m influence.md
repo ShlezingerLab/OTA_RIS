@@ -74,6 +74,8 @@ $$\lVert H\rVert^2 = \underbrace{\sum_k\lVert\mathbf a_k\rVert^2}_{=\,N_m p\ \te
 - **random $\phi$:** cross $\approx 0 \Rightarrow \lVert H\rVert=\sqrt{N_m p}$ — the raw cascade (6).
 - **matched $\phi$:** cross $\approx (0.886\,N_m)^2 \Rightarrow \lVert H\rVert=\sqrt{N_m p + (0.886\,N_m)^2}\approx 0.886\,N_m$ — the aligned extreme (7).
 
+The matched-$\phi$ value $(0.886\,N_m)^2$ is shown in **§10**: the aligned (parallel) component has amplitude $\lVert H_\parallel\rVert=\sum_k|b_k|\approx 0.886\,N_m$ (16), giving $\lVert H\rVert^2=\lVert H_\parallel\rVert^2+\lVert H_\perp\rVert^2=(0.886\,N_m)^2+N_m p$ (17). Matching term-by-term against (8′) identifies the cross with the aligned energy: $\text{cross}=\lVert H_\parallel\rVert^2\approx(0.886\,N_m)^2$.
+
 So $0.886\,N_m$ is the **amplitude** $\lVert H_\parallel\rVert=\sqrt{\text{cross}}$; the cross *energy* is its square $(0.886\,N_m)^2$.
 
 ---
@@ -176,13 +178,25 @@ $$\max_{|\phi_k|=1}\operatorname{Re}\langle\hat w,H\rangle = \sum_{k=1}^{N_m}|b_
 
 $$\mathbb E|b_k| = \tfrac{\sqrt\pi}{2}\approx 0.886. \tag{15}$$
 
+*Caveat — $b_k$ is not actually Gaussian; $0.886$ is the large-$p$ value.* Each column $\mathbf a_k=\mathbf h_{1,k}\otimes\mathbf h_{2,k}$ has product-of-Gaussian ("Bessel"-$K_0$) entries, so $b_k=\hat{\mathbf h}_{2,k}^H\hat W\overline{\mathbf h}_{1,k}$ is a **Gaussian scale-mixture**, $b_k\mid\mathbf h_{1,k}\sim\mathcal{CN}(0,s^2)$ with random scale $s=\lVert\hat W\overline{\mathbf h}_{1,k}\rVert$ — heavier-tailed than Gaussian (for $p=1$ it *is* the Bessel product). Two facts follow:
+
+$$\mathbb E|b_k|^2 = 1 \ \text{(exact, any }p), \qquad \mathbb E|b_k| = \tfrac{\sqrt\pi}{2}\,\mathbb E[s] \ \le\ 0.886, \quad \mathbb E[s]\xrightarrow[\,p=N_tN_r\to\infty\,]{}1. \tag{15'}$$
+
+So $\mathbb E|b_k|^2=1$ — the backbone of (17),(21) — is **distribution-free**, while the sharp $0.886$ is the **Jensen ceiling**, reached only as $p=N_tN_r$ grows (the scale $s$ concentrates to $1$). It depends on $N_tN_r$, **not on $N_m$**: $b_k$ is per-column: $N_tN_r$ sets the per-term constant $\to 0.886$, and $N_m$ only **counts** the terms below.
+
 Summing $N_m$ of them:
 
 $$\sum_{k=1}^{N_m}|b_k| \approx 0.886\,N_m. \tag{16}$$
 
 So **$0.886=\sqrt\pi/2$ = mean magnitude of one column's projection; $\times N_m$ = the aligned shadow.**
 
-**Step 3 — size of $\lVert H\rVert$ at this config.** Matched phases align the $\hat w$-component but leave the perpendicular parts with random phases (they don't cancel). By Pythagoras — parallel $0.886\,N_m$, perpendicular $\approx\sqrt{\sum_k\lVert\mathbf a_{k,\perp}\rVert^2}\approx\sqrt{N_m p}$:
+**Step 3 — size of $\lVert H\rVert$ at this config.** Matched phases align the $\hat w$-component but leave the perpendicular parts with random phases (they don't cancel).
+
+*Per column (Pythagoras), the energy $p$ splits into the aligned slice and the rest:*
+
+$$\lVert\mathbf a_{k,\perp}\rVert^2 = \underbrace{\lVert\mathbf a_k\rVert^2}_{=\,p} - \underbrace{|b_k|^2}_{=\,1} = p-1. \tag{16'}$$
+
+So the parallel part adds **coherently** to $0.886\,N_m$, and the perpendicular parts add **incoherently** (cross terms cancel) to $\sqrt{\sum_k\lVert\mathbf a_{k,\perp}\rVert^2}=\sqrt{N_m(p-1)}\approx\sqrt{N_m p}$. By Pythagoras:
 
 $$\lVert H\rVert \approx \sqrt{(0.886\,N_m)^2 + N_m\,p} \ \approx\ 0.886\,N_m \quad(N_m\gg p). \tag{17}$$
 
