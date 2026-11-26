@@ -67,6 +67,15 @@ $$\lVert H\rVert_{\text{raw}} \approx \sqrt{N_tN_rN_m} \quad(\propto\sqrt{N_m}),
 
 and (7)'s $0.886\,N_m$ is only the aligned upper extreme.
 
+**Both cases are just the two values of the cross term in (5).** Split $\lVert H\rVert^2$ into the phase-independent diagonal and the phase-controlled cross:
+
+$$\lVert H\rVert^2 = \underbrace{\sum_k\lVert\mathbf a_k\rVert^2}_{=\,N_m p\ \text{(fixed)}} \;+\; \underbrace{\sum_{k\ne l}\phi_k\bar\phi_l\langle\mathbf a_l,\mathbf a_k\rangle}_{\text{cross (phases control)}}. \tag{8'}$$
+
+- **random $\phi$:** cross $\approx 0 \Rightarrow \lVert H\rVert=\sqrt{N_m p}$ — the raw cascade (6).
+- **matched $\phi$:** cross $\approx (0.886\,N_m)^2 \Rightarrow \lVert H\rVert=\sqrt{N_m p + (0.886\,N_m)^2}\approx 0.886\,N_m$ — the aligned extreme (7).
+
+So $0.886\,N_m$ is the **amplitude** $\lVert H_\parallel\rVert=\sqrt{\text{cross}}$; the cross *energy* is its square $(0.886\,N_m)^2$.
+
 ---
 
 ## 4. Why the error grows — the cancellation factor $\kappa$
