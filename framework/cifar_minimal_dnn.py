@@ -13,8 +13,10 @@ The predicted class is argmax of the logits (softmax is monotonic, so it agrees
 with softmax + argmax).
 
 When `--wireless true`, the trained `linear` is replaced at inference by a
-physical RIS channel `H_2 diag(phi) H_1` whose phases `phi` are matched to the
-learned target `y = linear(s)` via `_optimize_phi_gd` (vendored, sionna-free).
+physical RIS channel `H_2 diag(phi) H_1`. Default phi is per-sample AGC-MSE.
+`--phi_cosine` aligns `vec(W)` with `vec(H)` (operator cosine, s-free, then
+AGC). `--phi_cosine_s` is the older per-sample cosine between `Ws` and `Hs`
+(`_optimize_phi_gd`).
 
 When `--simnet true`, a parallel end-to-end net (`CifarSimCNN`) replaces `linear`
 with a reconfigurable-controller cascade matching `train_minn` metanet/sim
@@ -873,6 +875,60 @@ def _optimize_phi_gd(s, y, H_1, H_2, n_m, iters=100, step_size=0.1):
     return torch.exp(1j * theta).detach()
 
 
+def _optimize_phi_cosine_op(W, H_1, H_2, n_m, iters=100, step_size=0.1):
+    """Unit-modulus phi maximizing real cosine between vec(W) and vec(H_eq).
+
+    ``H_eq = H2 diag(phi) H1``. ``W`` is (Nr, Nt) or (B, Nr, Nt); ``H_1`` is
+    (B, Nm, Nt), ``H_2`` is (B, Nr, Nm). Scale-invariant and ``s``-free: only
+    the operator direction is matched, so the receiver still applies AGC.
+    """
+    del n_m  # phi length is H_1.size(-2)
+    H_1 = H_1.detach()
+    H_2 = H_2.detach()
+    W = W.detach()
+    if W.dim() == 2:
+        W = W.unsqueeze(0)
+    B = H_1.size(0)
+    if W.size(0) == 1 and B > 1:
+        W = W.expand(B, -1, -1)
+    theta = torch.randn((B, H_1.size(-2)), device=H_1.device, requires_grad=True)
+    optimizer = torch.optim.Adam([theta], lr=step_size)
+    w_flat = torch.view_as_real(W).reshape(B, -1)
+
+    with torch.enable_grad():
+        for _ in range(iters):
+            phi = torch.exp(1j * theta)
+            H_eq = torch.bmm(H_2, H_1 * phi.unsqueeze(-1))
+            h_flat = torch.view_as_real(H_eq).reshape(B, -1)
+            loss = torch.mean(1.0 - F.cosine_similarity(w_flat, h_flat, dim=1))
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+
+    return torch.exp(1j * theta).detach()
+
+
+def _phi_cos_numerator(W, H_1, H_2):
+    """Closed-form phases maximizing the cosine numerator Re⟨W, H⟩_F.
+
+    ``H = H2 diag(phi) H1``. With ``b_k = ⟨W, h2_k h1_k^T⟩_F``,
+    ``phi_k = conj(b_k)/|b_k|`` and the numerator equals ``sum_k |b_k|``.
+    ``s``-free. Magnitude is not matched, so the receiver still applies AGC.
+    """
+    H_1 = H_1.detach()
+    H_2 = H_2.detach()
+    W = W.detach()
+    if W.dim() == 2:
+        W = W.unsqueeze(0)
+    B = H_1.size(0)
+    if W.size(0) == 1 and B > 1:
+        W = W.expand(B, -1, -1)
+    # b_k = sum_{ij} conj(W_ij) H2_{ik} H1_{kj}
+    temp = torch.einsum("bij,bkj->bki", W.conj(), H_1)
+    b = torch.einsum("bik,bki->bk", H_2, temp)
+    return (b.conj() / b.abs().clamp_min(1e-12)).detach()
+
+
 def _optimize_phi_agc_mse(s, y, H_1, H_2, n_m, iters=100, step_size=0.1):
     """Match RIS phases by real-AGC MSE (same optimum as real cosine, different loss).
 
@@ -979,7 +1035,7 @@ def _optimize_phi_frob(W, H_1, H_2, n_m, sigma_half=None, iters=100, step_size=0
     optimizer = torch.optim.Adam([theta], lr=step_size)
 
     def _resid(phi):
-        H_eq = torch.bmm(H_2, torch.bmm(torch.diag_embed(phi), H_1))   # (B,Nr,Nt)
+        H_eq = torch.bmm(H_2, H_1 * phi.unsqueeze(-1))                 # (B,Nr,Nt)
         A = H_eq if S is None else torch.matmul(H_eq, S)
         Bt = W if S is None else torch.matmul(W, S)
         # eta == 1 by design: W is trained so ||W||_F = tau ~= ||H_eq||_F, so we
@@ -1188,18 +1244,23 @@ def make_ris_channel_pools(n_t, n_r, n_m, device, channel_type, kappa,
 
 def wireless_forward(model, x, H_1_all, H_2_all, snr_db, device, phi_iters,
                      H_1_b=None, H_2_b=None, return_parts=False, abs_sigma2=None,
-                     phi_cosine=False, phi_spectral=False, phi_frob=False,
-                     phi_weighted=False):
+                     phi_cosine=False, phi_cosine_s=False, phi_cos_numerator=False,
+                     phi_spectral=False, phi_frob=False, phi_weighted=False,
+                     h_frob2=None, cos_sim=None):
     """RIS-channel logits: encoder -> H_2 diag(phi) H_1 (replaces `linear`) -> decoder.
 
     Default phi solver is real-AGC MSE (``_optimize_phi_agc_mse``). Pass
-    ``phi_cosine=True`` for the older cosine-similarity Adam path;
+    ``phi_cosine=True`` to maximize cosine(vec(W), vec(H_eq)) (s-free, then AGC);
+    ``phi_cos_numerator=True`` for the closed-form maximizer of the numerator
+    ``Re⟨W, H⟩_F`` (matched filter, then AGC);
+    ``phi_cosine_s=True`` for the per-sample cosine between ``Ws`` and ``Hs``;
     ``phi_spectral=True`` to minimize ``||W - H2 diag(phi) H1||_2`` (no ``s``); or
     ``phi_frob=True`` to minimize the Frobenius error ``||W - H_eq||_F`` with
     ``eta == 1`` / no receiver gain (``phi_weighted=True`` weights it by
-    ``Sigma_s^{1/2}``). The ``frob`` path applies ``phi`` raw and assumes ``W`` was
-    trained so ``||W||_F = tau`` (see §6.3), so ``H_eq ~= W`` directly. The spectral
-    path uses the raw output (no AGC); all other paths use real AGC.
+    ``Sigma_s^{1/2}``). Priority is spectral, frob, cosine numerator, operator
+    cosine, signal cosine, then AGC-MSE. The ``frob`` path applies ``phi`` raw and assumes ``W``
+    was trained so ``||W||_F = tau`` (see §6.3), so ``H_eq ~= W`` directly. The
+    spectral path uses the raw output (no AGC); all other paths use real AGC.
 
     If `H_1_b` / `H_2_b` are provided (batch channel tensors), they are used as-is;
     otherwise channels are sampled randomly from `H_1_all` / `H_2_all`.
@@ -1246,12 +1307,36 @@ def wireless_forward(model, x, H_1_all, H_2_all, snr_db, device, phi_iters,
         # (no eta computed), so phi is already aligned to W. Use it raw, no gain.
         phi, _ = _optimize_phi_frob(
             W, H_1_opt, H_2_opt, n_m, sigma_half=sigma_half, iters=phi_iters)
+    elif phi_cos_numerator:
+        W = _complex_W_from_linear(model)
+        phi = _phi_cos_numerator(W, H_1_opt, H_2_opt)
     elif phi_cosine:
+        W = _complex_W_from_linear(model)
+        phi = _optimize_phi_cosine_op(W, H_1_opt, H_2_opt, n_m, iters=phi_iters)
+    elif phi_cosine_s:
         phi = _optimize_phi_gd(s, y_learned, H_1_b, H_2_opt, n_m, iters=phi_iters)
     else:
         phi = _optimize_phi_agc_mse(s, y_learned, H_1_opt, H_2_opt, n_m, iters=phi_iters)
     H_1_s = torch.bmm(H_1_b, s.unsqueeze(-1)).squeeze(-1)              # (B, Nm)  TRUE channel
     y_ris_raw = torch.bmm(H_2_b, (H_1_s * phi).unsqueeze(-1)).squeeze(-1)  # (B, Nr) = A phi, TRUE channel
+    report_op_cos = bool(phi_cosine or phi_cos_numerator)
+    if h_frob2 is not None or (cos_sim is not None and report_op_cos):
+        # ||H_eq||_F^2 and operator cosine use H_eq = H2 diag(phi) H1, before noise/AGC.
+        H_eq = torch.bmm(H_2_b, H_1_b * phi.unsqueeze(-1))
+        if h_frob2 is not None:
+            h_frob2.append(H_eq.abs().pow(2).sum(dim=(-2, -1)).detach())
+        if cos_sim is not None and report_op_cos:
+            W = _complex_W_from_linear(model)
+            if W.dim() == 2:
+                W = W.unsqueeze(0).expand(B, -1, -1)
+            w_flat = torch.view_as_real(W).reshape(B, -1)
+            h_flat = torch.view_as_real(H_eq).reshape(B, -1)
+            cos_sim.append(F.cosine_similarity(w_flat, h_flat, dim=1).detach())
+    if cos_sim is not None and not report_op_cos:
+        # Per-sample real cosine: noiseless Hs vs teacher target Ws.
+        y_flat = torch.view_as_real(y_learned).reshape(y_learned.size(0), -1)
+        v_flat = torch.view_as_real(y_ris_raw).reshape(y_ris_raw.size(0), -1)
+        cos_sim.append(F.cosine_similarity(y_flat, v_flat, dim=1).detach())
     if abs_sigma2 is None:
         # Default: pipeline's relative-SNR noise (power referenced to the received signal).
         y_ris = y_ris_raw + noise(y_ris_raw, snr_db)
@@ -1267,10 +1352,11 @@ def wireless_forward(model, x, H_1_all, H_2_all, snr_db, device, phi_iters,
     if not (phi_spectral or phi_frob):
         y_ris = _norm_match_to_target(y_ris, y_learned)
 
-    # The operator-matching paths (spectral/frob) target the pre-BN complex W, so if
+    # The scale-matching paths (spectral/frob) target the pre-BN complex W, so if
     # the teacher mid has BatchNorm, re-apply it digitally before decoding (same as
-    # airfc_forward). The signal paths (default/cosine) match intermediate(s) with BN
-    # already baked into the target, so they must NOT re-apply it.
+    # airfc_forward). Operator cosine also targets W but is scale-invariant, so it
+    # uses AGC onto intermediate(s) and must NOT re-apply BN. Signal paths
+    # (default / cosine_s) match intermediate(s) with BN already in the target.
     if (phi_spectral or phi_frob) and getattr(model, "mid", None) is not None \
             and getattr(model.mid, "bn", None) is not None:
         yf = torch.view_as_real(y_ris).reshape(B, -1)
@@ -1396,17 +1482,23 @@ def airfc_forward(model, x, H_1_all, H_2_all, snr_db, device, phi_iters,
 @torch.no_grad()
 def evaluate_wireless(model, x, y, H_1_all, H_2_all, snr_db, device, phi_iters,
                       batch_size=500, channel_indices=None, phi_cosine=False,
-                      phi_spectral=False, phi_frob=False, phi_weighted=False):
+                      phi_cosine_s=False, phi_cos_numerator=False,
+                      phi_spectral=False, phi_frob=False,
+                      phi_weighted=False, return_h_energy=False):
     """Test accuracy (%) of the wireless RIS path.
 
     If `channel_indices` has shape (N,) matching `x`, each test sample uses that
     fixed pool index (for paired comparison with SimNet). Otherwise channels are
     re-sampled randomly per batch.
 
-    Default phi is AGC-MSE. ``phi_cosine=True`` uses cosine GD instead.
+    Default phi is AGC-MSE. ``phi_cosine=True`` maximizes cosine(vec(W), vec(H)).
+    ``phi_cos_numerator=True`` maximizes the numerator Re⟨W, H⟩ (matched filter).
+    ``phi_cosine_s=True`` maximizes per-sample cosine(Ws, Hs).
     ``phi_spectral=True`` minimizes the spectral norm ``||W - H_eq||_2``.
     ``phi_frob=True`` minimizes ``||W - H_eq||_F`` with ``eta == 1`` (uniform) or,
     with ``phi_weighted=True``, the ``Sigma_s``-weighted Frobenius error.
+    When ``return_h_energy``, also returns mean ``||H||_F^2`` and mean cosine
+    (operator cosine if ``phi_cosine`` or ``phi_cos_numerator``, else per-sample cosine).
     """
     model.eval()
     y = y.to(device)
@@ -1420,25 +1512,36 @@ def evaluate_wireless(model, x, y, H_1_all, H_2_all, snr_db, device, phi_iters,
                 f"number of samples ({x.size(0)})"
             )
     correct, total = 0, 0
+    h_chunks = [] if return_h_energy else None
+    cos_chunks = [] if return_h_energy else None
     for start in range(0, x.size(0), batch_size):
         xb = x[start:start + batch_size]
         yb = y[start:start + batch_size]
         if channel_indices is None:
             logits = wireless_forward(
                 model, xb, H_1_all, H_2_all, snr_db, device, phi_iters,
-                phi_cosine=phi_cosine, phi_spectral=phi_spectral,
-                phi_frob=phi_frob, phi_weighted=phi_weighted)
+                phi_cosine=phi_cosine, phi_cosine_s=phi_cosine_s,
+                phi_cos_numerator=phi_cos_numerator, phi_spectral=phi_spectral,
+                phi_frob=phi_frob, phi_weighted=phi_weighted,
+                h_frob2=h_chunks, cos_sim=cos_chunks)
         else:
             ch = channel_indices[start:start + batch_size]
             logits = wireless_forward(
                 model, xb, H_1_all, H_2_all, snr_db, device, phi_iters,
                 H_1_b=H_1_all[ch], H_2_b=H_2_all[ch], phi_cosine=phi_cosine,
-                phi_spectral=phi_spectral, phi_frob=phi_frob,
-                phi_weighted=phi_weighted,
+                phi_cosine_s=phi_cosine_s, phi_cos_numerator=phi_cos_numerator,
+                phi_spectral=phi_spectral,
+                phi_frob=phi_frob, phi_weighted=phi_weighted,
+                h_frob2=h_chunks, cos_sim=cos_chunks,
             )
         correct += (logits.argmax(1) == yb).sum().item()
         total += yb.size(0)
-    return 100.0 * correct / max(total, 1)
+    acc = 100.0 * correct / max(total, 1)
+    if return_h_energy:
+        h_energy = float(torch.cat(h_chunks).mean().item()) if h_chunks else float("nan")
+        mean_cos = float(torch.cat(cos_chunks).mean().item()) if cos_chunks else float("nan")
+        return acc, h_energy, mean_cos
+    return acc
 
 
 def _rx_perp_projector(n_r, device, freq_hz=DEFAULT_CARRIER_FREQ_HZ,
@@ -2539,35 +2642,39 @@ def evaluate_kappa_sweep(model, x_te, y_te, teacher_acc, kappas, device,
                          do_wireless=True, do_airfc=False,
                          airfc_n_m=None, airfc_phi_iters=None,
                          dataset=DEFAULT_DATASET, phi_cosine=False,
-                         phi_frob=False, phi_weighted=False):
+                         phi_cosine_s=False, phi_frob=False, phi_weighted=False):
     """Sweep a single teacher's wireless RIS / AirFC across Ricean kappa.
 
     - teacher_acc: fixed digital bound (passed in).
     - wireless RIS: default AGC-MSE phi for the primary --inter teacher.
     - AirFC: P/Phi/U AO; requires --inter linear.
     - SimNet E2E: optional list of ``(label, CifarSimCNN)`` (each own channel pool).
-    - ``phi_cosine``: also evaluate Linear RIS with cosine GD on the same channels.
+    - ``phi_cosine``: also evaluate operator cosine(vec(W), vec(H)) on the same channels.
+    - ``phi_cosine_s``: also evaluate per-sample cosine(Ws, Hs) on the same channels.
     - ``phi_frob``: also evaluate the s-free frob RIS (eta=1) as an extra curve.
 
     Returns list of
     ``(kappa, teacher_acc, ris_acc_or_nan, sim_accs_tuple, airfc_acc_or_nan,
-    ris_cosine_acc_or_nan, ris_frob_acc_or_nan)``.
+    ris_cosine_acc_or_nan, ris_cosine_s_acc_or_nan, ris_frob_acc_or_nan)``.
     """
     n_m = int(model.n_m if n_m is None else n_m)
     airfc_n_m = int(n_m if airfc_n_m is None else airfc_n_m)
     airfc_phi_iters = int(phi_iters if airfc_phi_iters is None else airfc_phi_iters)
     sim_models = list(sim_models or [])
     do_phi_cosine = bool(phi_cosine) and bool(do_wireless)
+    do_phi_cosine_s = bool(phi_cosine_s) and bool(do_wireless)
     do_phi_frob = bool(phi_frob) and bool(do_wireless)
     results = []
     for kappa in kappas:
         print(
             f"\n=== Kappa sweep | kappa={kappa:g} | channel=geometric_ricean | "
             f"N_m(wl)={n_m} | N_m(AirFC)={airfc_n_m}"
-            f"{' | phi_cosine' if do_phi_cosine else ''} ==="
+            f"{' | phi_cosine' if do_phi_cosine else ''}"
+            f"{' | phi_cosine_s' if do_phi_cosine_s else ''} ==="
         )
         ris = float("nan")
         ris_cosine = float("nan")
+        ris_cosine_s = float("nan")
         ris_frob = float("nan")
         airfc_acc = float("nan")
         airfc_res = float("nan")
@@ -2585,6 +2692,11 @@ def evaluate_kappa_sweep(model, x_te, y_te, teacher_acc, kappas, device,
                     ris_cosine = evaluate_wireless(
                         model, x_te, y_te, H_1_wl, H_2_wl, snr_db, device, phi_iters,
                         channel_indices=ch_wl, phi_cosine=True,
+                    )
+                if do_phi_cosine_s:
+                    ris_cosine_s = evaluate_wireless(
+                        model, x_te, y_te, H_1_wl, H_2_wl, snr_db, device, phi_iters,
+                        channel_indices=ch_wl, phi_cosine_s=True,
                     )
                 if do_phi_frob:
                     ris_frob = evaluate_wireless(
@@ -2612,7 +2724,9 @@ def evaluate_kappa_sweep(model, x_te, y_te, teacher_acc, kappas, device,
         if do_wireless:
             parts.append(f"{inter_label} RIS={ris:.2f}%")
         if do_phi_cosine:
-            parts.append(f"RIS cosine={ris_cosine:.2f}%")
+            parts.append(f"RIS cos(W,H)={ris_cosine:.2f}%")
+        if do_phi_cosine_s:
+            parts.append(f"RIS cos(s)={ris_cosine_s:.2f}%")
         if do_phi_frob:
             parts.append(f"RIS frob={ris_frob:.2f}%")
         if do_airfc:
@@ -2629,6 +2743,7 @@ def evaluate_kappa_sweep(model, x_te, y_te, teacher_acc, kappas, device,
                 sim_accs,
                 float(airfc_acc),
                 float(ris_cosine),
+                float(ris_cosine_s),
                 float(ris_frob),
             )
         )
@@ -2831,13 +2946,14 @@ def plot_n_m_sweep_mse(n_ms, nmse_agc, nmse_mrt, nmse_ls, free_opt, phys_opt,
 def plot_kappa_sweep(kappas, teacher_acc, ris_accs=None, path=None,
                      simnet_accs=None, airfc_accs=None, snr_db=None,
                      inter_label="RIS", simnet_series=None, ris_cosine_accs=None,
-                     ris_frob_accs=None):
+                     ris_cosine_s_accs=None, ris_frob_accs=None):
     """Plot teacher bound + optional wireless RIS / AirFC / SimNet vs log10(1/kappa).
 
     ``simnet_series`` is ``[(label, accs), ...]``. A single 1-D ``simnet_accs``
-    is treated as one curve labeled ``E2E``. ``ris_cosine_accs`` is the optional
-    cosine-phi Linear RIS curve (``--phi_cosine``); ``ris_frob_accs`` the s-free
-    frob curve (``--phi_frob``). Default ``ris_accs`` is AGC-MSE.
+    is treated as one curve labeled ``E2E``. ``ris_cosine_accs`` is operator
+    cosine(vec(W), vec(H)) (``--phi_cosine``); ``ris_cosine_s_accs`` is per-sample
+    cosine(Ws, Hs) (``--phi_cosine_s``); ``ris_frob_accs`` the s-free frob curve
+    (``--phi_frob``). Default ``ris_accs`` is AGC-MSE.
     """
     plt = _matplotlib_pyplot()
     inv_kappa = 1.0 / np.asarray(kappas, dtype=np.float64)
@@ -2858,7 +2974,12 @@ def plot_kappa_sweep(kappas, teacher_acc, ris_accs=None, path=None,
         ris_cosine_accs = np.asarray(ris_cosine_accs, dtype=np.float64)[order]
         if np.isfinite(ris_cosine_accs).any():
             ax.plot(x_values, ris_cosine_accs, marker="^", color="C4",
-                    label="RIS cosine")
+                    label="RIS cos(W,H)")
+    if ris_cosine_s_accs is not None:
+        ris_cosine_s_accs = np.asarray(ris_cosine_s_accs, dtype=np.float64)[order]
+        if np.isfinite(ris_cosine_s_accs).any():
+            ax.plot(x_values, ris_cosine_s_accs, marker="v", color="C5",
+                    label="RIS cos(s)")
     if ris_frob_accs is not None:
         ris_frob_accs = np.asarray(ris_frob_accs, dtype=np.float64)[order]
         if np.isfinite(ris_frob_accs).any():
@@ -2994,21 +3115,38 @@ def evaluate_n_m_sweep(model, x_te, y_te, teacher_acc, n_ms, device, snr_db,
                        channel_type, kappa, phi_iters, num_channels,
                        airfc_phi_iters=None, dataset=DEFAULT_DATASET,
                        phi_spectral=False, do_airfc=False,
-                       phi_frob=False, phi_weighted=False):
+                       phi_frob=False, phi_weighted=False, phi_cosine=False,
+                       phi_cosine_s=False, phi_cos_numerator=False):
     """Evaluate teacher vs wireless RIS accuracy vs N_m.
 
     AirFC is included only when ``do_airfc`` is true (``--airfc true``).
     Wireless uses `phi_iters`; AirFC uses `airfc_phi_iters` (defaults to `phi_iters`).
-    Returns list of (n_m, teacher_acc, wireless_acc, airfc_acc).
+    ``phi_cosine=True`` selects operator cosine(vec(W), vec(H)) for the wireless
+    column. ``phi_cos_numerator=True`` selects the matched filter that maximizes
+    ``Re⟨W, H⟩``. ``phi_cosine_s=True`` selects per-sample cosine(Ws, Hs). Spectral
+    and frob take priority; numerator takes priority over both cosines.
+    Returns list of (n_m, teacher_acc, wireless_acc, airfc_acc, h_energy, mean_cos),
+    where ``h_energy`` is the test-set mean of ``||H_2 diag(phi) H_1||_F^2``
+    before noise and AGC, and ``mean_cos`` is the mean operator cosine when
+    ``phi_cosine`` or ``phi_cos_numerator`` else the mean per-sample cosine.
     """
     airfc_phi_iters = int(phi_iters if airfc_phi_iters is None else airfc_phi_iters)
+    use_numerator = bool(phi_cos_numerator) and not phi_spectral and not phi_frob
+    use_cosine = bool(phi_cosine) and not use_numerator and not phi_spectral and not phi_frob
+    use_cosine_s = (
+        bool(phi_cosine_s) and not use_numerator and not use_cosine
+        and not phi_spectral and not phi_frob
+    )
     results = []
     for n_m in n_ms:
         n_m = int(n_m)
         print(
             f"\n=== N_m sweep | N_m={n_m} | SNR={snr_db:g} dB | "
             f"channel={channel_settings_label(channel_type, kappa)}"
-            f"{_phi_label(phi_spectral, phi_frob, phi_weighted)} ==="
+            f"{_phi_label(phi_spectral, phi_frob, phi_weighted)}"
+            f"{' | phi=cos-num' if use_numerator else ''}"
+            f"{' | phi=cos(W,H)' if use_cosine else ''}"
+            f"{' | phi=cos(s)' if use_cosine_s else ''} ==="
         )
         pool_seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
         H_1_wl, H_2_wl = make_ris_channel_pools(
@@ -3022,10 +3160,13 @@ def evaluate_n_m_sweep(model, x_te, y_te, teacher_acc, n_ms, device, snr_db,
         channel_indices = torch.randint(
             0, H_1_wl.size(0), (x_te.size(0),), device=device,
         )
-        wireless_acc = evaluate_wireless(
+        wireless_acc, h_energy, mean_cos = evaluate_wireless(
             model, x_te, y_te, H_1_wl, H_2_wl, snr_db, device, phi_iters,
-            channel_indices=channel_indices, phi_spectral=phi_spectral,
+            channel_indices=channel_indices, phi_cosine=use_cosine,
+            phi_cosine_s=use_cosine_s, phi_cos_numerator=use_numerator,
+            phi_spectral=phi_spectral,
             phi_frob=phi_frob, phi_weighted=phi_weighted,
+            return_h_energy=True,
         )
         airfc_acc = float("nan")
         if do_airfc:
@@ -3041,15 +3182,21 @@ def evaluate_n_m_sweep(model, x_te, y_te, teacher_acc, n_ms, device, snr_db,
                 model, x_te, y_te, H_1_af, H_2_af, snr_db, device, airfc_phi_iters,
                 channel_indices=channel_indices, dataset=dataset,
             )
+        c_gauss = math.sqrt(math.pi) / 2.0
+        p_dim = model.n_t * model.n_r
+        h_expected = (c_gauss * n_m) ** 2 + n_m * (p_dim - 1)
         parts = [
-            f"teacher={teacher_acc:.2f}%",
-            f"wireless={wireless_acc:.2f}%",
+            f"gap={abs(teacher_acc - wireless_acc):.2f}%",
+            f"E||H||_F^2={h_energy:.6e}",
+            f"expected ||H||_F^2={h_expected:.6e}",
+            f"mean cos={mean_cos:.4f}",
         ]
         if do_airfc:
             parts.append(f"AirFC={airfc_acc:.2f}%")
         print("  " + " | ".join(parts))
         results.append(
-            (float(n_m), float(teacher_acc), float(wireless_acc), float(airfc_acc))
+            (float(n_m), float(teacher_acc), float(wireless_acc), float(airfc_acc),
+             float(h_energy), float(mean_cos))
         )
     return results
 
@@ -3269,7 +3416,8 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
              dataset=DEFAULT_DATASET,
              data_dir=None,
              airfc_debug=False, mse=False, mse_opt_subset=16,
-             phi_cosine=False, ls=False, phi_spectral=False,
+             phi_cosine=False, phi_cosine_s=False, phi_cos_numerator=False,
+             ls=False, phi_spectral=False,
              phi_frob=False, phi_weighted=False):
     """Train (or load) the teacher net and return (test_acc, wireless_acc, simnet_acc).
 
@@ -3621,7 +3769,9 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
         if do_wireless_sweep:
             extras.append(f"{inter_name} RIS")
         if do_wireless_sweep and phi_cosine:
-            extras.append("RIS cosine")
+            extras.append("RIS cos(W,H)")
+        if do_wireless_sweep and phi_cosine_s:
+            extras.append("RIS cos(s)")
         if do_phi_frob_k:
             extras.append("RIS frob")
         if do_airfc_sweep:
@@ -3638,7 +3788,7 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
             inter_label=inter_name,
             do_wireless=do_wireless_sweep, do_airfc=do_airfc_sweep,
             airfc_n_m=airfc_n_m, airfc_phi_iters=airfc_phi_iters,
-            dataset=dataset, phi_cosine=phi_cosine,
+            dataset=dataset, phi_cosine=phi_cosine, phi_cosine_s=phi_cosine_s,
             phi_frob=phi_frob, phi_weighted=phi_weighted,
         )
         print(f"{inter_name} teacher : {acc:.2f}%")
@@ -3646,7 +3796,9 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
         if do_wireless_sweep:
             headers.append(f"{inter_name} RIS")
         if do_wireless_sweep and phi_cosine:
-            headers.append("RIS cosine")
+            headers.append("RIS cos(W,H)")
+        if do_wireless_sweep and phi_cosine_s:
+            headers.append("RIS cos(s)")
         if do_phi_frob_k:
             headers.append("RIS frob")
         if do_airfc_sweep:
@@ -3654,7 +3806,7 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
         headers.extend(sim_labels)
         print("\n   " + " | ".join(f"{h:>10}" for h in headers))
         for (kappa_value, _, ris, sweep_sim_accs, sweep_airfc_acc, sweep_cos,
-             sweep_frob) in sweep_results:
+             sweep_cos_s, sweep_frob) in sweep_results:
             cols = [
                 f"{kappa_value:10g}",
                 f"{1.0 / kappa_value:10.4f}",
@@ -3663,6 +3815,8 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
                 cols.append(f"{ris:9.2f}%")
             if do_wireless_sweep and phi_cosine:
                 cols.append(f"{sweep_cos:9.2f}%")
+            if do_wireless_sweep and phi_cosine_s:
+                cols.append(f"{sweep_cos_s:9.2f}%")
             if do_phi_frob_k:
                 cols.append(f"{sweep_frob:9.2f}%")
             if do_airfc_sweep:
@@ -3682,8 +3836,12 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
                 [row[5] for row in sweep_results]
                 if (do_wireless_sweep and phi_cosine) else None
             )
+            ris_cosine_s_accs = (
+                [row[6] for row in sweep_results]
+                if (do_wireless_sweep and phi_cosine_s) else None
+            )
             ris_frob_accs = (
-                [row[6] for row in sweep_results] if do_phi_frob_k else None
+                [row[7] for row in sweep_results] if do_phi_frob_k else None
             )
             sweep_plot_path = (
                 os.path.join(
@@ -3696,7 +3854,7 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
                 kappas, acc, ris_accs=ris_accs, path=sweep_plot_path,
                 airfc_accs=airfc_accs, snr_db=snr_db, inter_label=inter_name,
                 simnet_series=simnet_series, ris_cosine_accs=ris_cosine_accs,
-                ris_frob_accs=ris_frob_accs,
+                ris_cosine_s_accs=ris_cosine_s_accs, ris_frob_accs=ris_frob_accs,
             )
 
     if snr_sweep is not None:
@@ -3852,20 +4010,25 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
             airfc_phi_iters=airfc_phi_iters, dataset=dataset,
             phi_spectral=phi_spectral, do_airfc=run_airfc,
             phi_frob=phi_frob, phi_weighted=phi_weighted,
+            phi_cosine=phi_cosine, phi_cosine_s=phi_cosine_s,
+            phi_cos_numerator=phi_cos_numerator,
         )
         print(f"teacher : {acc:.2f}%")
+        c_gauss = math.sqrt(math.pi) / 2.0
+        p_dim = model.n_t * model.n_r
+        op_cos = bool(phi_cosine or phi_cos_numerator) and not phi_spectral and not phi_frob
+        cos_col = "cos(W,H)" if op_cos else "mean cos"
         if run_airfc:
-            print("\n     N_m | teacher acc | wireless acc | AirFC acc | gap(wl)")
+            print(f"\n     N_m | |acc gap| | AirFC acc | E||H||_F^2 | expected ||H||_F^2 | {cos_col}")
         else:
-            print("\n     N_m | teacher acc | wireless acc | gap(wl)")
-        for n_m_value, teacher_acc, sweep_wireless_acc, sweep_airfc_acc in sweep_results:
-            line = (
-                f"{n_m_value:8g} | {teacher_acc:11.2f}% | "
-                f"{sweep_wireless_acc:12.2f}% | "
-            )
+            print(f"\n     N_m | |acc gap| | E||H||_F^2 | expected ||H||_F^2 | {cos_col}")
+        for (n_m_value, teacher_acc, sweep_wireless_acc, sweep_airfc_acc,
+             h_energy, mean_cos) in sweep_results:
+            h_expected = (c_gauss * n_m_value) ** 2 + n_m_value * (p_dim - 1)
+            line = f"{n_m_value:8g} | {abs(teacher_acc - sweep_wireless_acc):7.2f}% | "
             if run_airfc:
                 line += f"{sweep_airfc_acc:9.2f}% | "
-            line += f"{teacher_acc - sweep_wireless_acc:7.2f}%"
+            line += f"{h_energy:12.4e} | {h_expected:18.4e} | {mean_cos:8.4f}"
             print(line)
         if make_plots:
             n_ms = [row[0] for row in sweep_results]
@@ -3889,11 +4052,20 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
         and n_m_sweep is None
     ):
         if wireless:
+            use_numerator = bool(phi_cos_numerator) and not phi_spectral and not phi_frob
+            use_cosine = bool(phi_cosine) and not use_numerator and not phi_spectral and not phi_frob
+            use_cosine_s = (
+                bool(phi_cosine_s) and not use_numerator and not use_cosine
+                and not phi_spectral and not phi_frob
+            )
             print(
                 f"\n=== Wireless RIS path | n_t={model.n_t}, n_r={model.n_r}, "
                 f"n_m={n_m}, SNR={snr_db:g} dB, phi_iters={phi_iters}, "
                 f"channel={channel_settings_label(channel_type, kappa)}"
-                f"{_phi_label(phi_spectral, phi_frob, phi_weighted)} ==="
+                f"{_phi_label(phi_spectral, phi_frob, phi_weighted)}"
+                f"{' | phi=cos-num' if use_numerator else ''}"
+                f"{' | phi=cos(W,H)' if use_cosine else ''}"
+                f"{' | phi=cos(s)' if use_cosine_s else ''} ==="
             )
             H_1_all, H_2_all = make_ris_channel_pools(
                 model.n_t, model.n_r, n_m, device, channel_type, kappa,
@@ -3901,6 +4073,8 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
             )
             wireless_acc = evaluate_wireless(
                 model, x_te, y_te, H_1_all, H_2_all, snr_db, device, phi_iters,
+                phi_cosine=use_cosine, phi_cosine_s=use_cosine_s,
+                phi_cos_numerator=use_numerator,
                 phi_spectral=phi_spectral, phi_frob=phi_frob,
                 phi_weighted=phi_weighted)
         if run_airfc:
@@ -4438,10 +4612,27 @@ if __name__ == "__main__":
                         help=f"Wireless RIS phi GD iters (default {DEFAULT_PHI_ITERS})")
     parser.add_argument("--phi_cosine", type=str, nargs="?", const="true",
                         default="false", choices=["true", "false"],
-                        help="With --kappa_sweep and --wireless, also plot a second "
-                             "Linear RIS curve using cosine-similarity phi GD. "
-                             "Default wireless phi is AGC-MSE. Bare --phi_cosine "
-                             "means true.")
+                        help="Operator cosine phi: maximize cosine(vec(W), vec(H)) "
+                             "with H = H2 diag(phi) H1 (s-free, then AGC). On "
+                             "--kappa_sweep this adds a curve beside default AGC-MSE. "
+                             "On --n_m_sweep and the single-point wireless eval it "
+                             "is the wireless phi solver, unless --phi_spectral "
+                             "or --phi_frob is also set. Bare --phi_cosine means true.")
+    parser.add_argument("--phi_cos_numerator", type=str, nargs="?", const="true",
+                        default="false", choices=["true", "false"],
+                        help="Matched-filter phi: maximize the cosine numerator "
+                             "Re<W, H>_F (closed form phi_k=conj(b_k)/|b_k|), then "
+                             "AGC. On --n_m_sweep and the single-point eval it is "
+                             "the wireless phi solver unless --phi_spectral or "
+                             "--phi_frob is set. Bare --phi_cos_numerator means true.")
+    parser.add_argument("--phi_cosine_s", type=str, nargs="?", const="true",
+                        default="false", choices=["true", "false"],
+                        help="Per-sample cosine phi: maximize cosine(Ws, Hs). "
+                             "The previous --phi_cosine. On --kappa_sweep this adds "
+                             "a curve beside default AGC-MSE. On --n_m_sweep and the "
+                             "single-point eval it is the wireless phi solver unless "
+                             "--phi_cosine, --phi_spectral, or --phi_frob is set. "
+                             "Bare --phi_cosine_s means true.")
     parser.add_argument("--phi_spectral", type=str, nargs="?", const="true",
                         default="false", choices=["true", "false"],
                         help="Wireless phi minimizes spectral norm "
@@ -4476,8 +4667,9 @@ if __name__ == "__main__":
                         help="Sweep the primary --inter teacher's wireless RIS vs "
                              "log10(1/kappa). Default RIS phi is AGC-MSE. With "
                              "--airfc true and --inter linear, also plots AirFC. "
-                             "Add --simnet true for E2E, or --phi_cosine for the "
-                             "old cosine-phi curve beside default RIS. With --mse, "
+                             "Add --simnet true for E2E, --phi_cosine for operator "
+                             "cosine(vec(W), vec(H)), or --phi_cosine_s for "
+                             "per-sample cosine(Ws, Hs). With --mse, "
                              "switches to synthesis-NMSE vs kappa (AGC + Thm 2 floor; "
                              "add --ls for LS + physical optimum; skips accuracy). "
                              "Pass no value/auto for 7 log-spaced kappa=1..100, or "
@@ -4487,6 +4679,8 @@ if __name__ == "__main__":
                              "0..60 step 5, or comma-separated values.")
     parser.add_argument("--n_m_sweep", type=str, nargs="?", const="auto", default=None,
                         help="N_m sweep for wireless and AirFC (same N_m each point). "
+                             "--phi_cosine uses operator cosine(vec(W), vec(H)); "
+                             "--phi_cosine_s uses per-sample cosine(Ws, Hs). "
                              "With --mse, switches to synthesis-NMSE vs N_m at fixed "
                              "--kappa / --channel_type (skips accuracy). "
                              "Pass no value/auto for 16,32,64,128, or comma-separated ints.")
@@ -4506,6 +4700,8 @@ if __name__ == "__main__":
     airfc = args.airfc == "true"
     airfc_debug = args.airfc_debug == "true"
     phi_cosine = args.phi_cosine == "true"
+    phi_cosine_s = args.phi_cosine_s == "true"
+    phi_cos_numerator = args.phi_cos_numerator == "true"
     phi_spectral = args.phi_spectral == "true"
     phi_weighted = args.phi_weighted == "true"
     phi_frob = args.phi_frob == "true" or phi_weighted   # --phi_weighted implies --phi_frob
@@ -4679,7 +4875,9 @@ if __name__ == "__main__":
             dataset=dataset,
             airfc_debug=airfc_debug, mse=mse,
             mse_opt_subset=args.mse_opt_subset,
-            phi_cosine=phi_cosine, ls=ls, phi_spectral=phi_spectral,
+            phi_cosine=phi_cosine, phi_cosine_s=phi_cosine_s,
+            phi_cos_numerator=phi_cos_numerator, ls=ls,
+            phi_spectral=phi_spectral,
             phi_frob=phi_frob, phi_weighted=phi_weighted,
         )
         if wireless_acc is not None:
