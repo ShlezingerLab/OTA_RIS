@@ -117,7 +117,7 @@ COMPARE_E2E_PATH_MNIST = os.path.join(
 # ---------------------------------------------------------------------------
 DEFAULT_N_T = 16
 DEFAULT_N_R = 8
-DEFAULT_N_M = 64
+DEFAULT_N_M = 256
 DEFAULT_NUM_CLASSES = 10
 DEFAULT_POWER = 1.0
 DEFAULT_SNR_DB = 60.0
@@ -951,23 +951,22 @@ def _sigma_half_from_batch(s):
 
 
 def _optimize_phi_frob(W, H_1, H_2, n_m, sigma_half=None, iters=100, step_size=0.1):
-    """Match phi by the Frobenius operator error with an optimal global scale.
+    """Match phi by the Frobenius operator error, with ``eta == 1`` (no gain).
 
-    Minimizes over unit-modulus ``phi`` (with a closed-form global complex scale
-    ``eta``)::
+    Minimizes over unit-modulus ``phi``::
 
-        min_eta || (W - eta * H_eq) S ||_F,     H_eq = H2 diag(phi) H1,
+        min_phi || (W - H_eq) S ||_F,     H_eq = H2 diag(phi) H1,
 
     where ``S = sigma_half`` (``Sigma_s^{1/2}`` for the data-weighted variant) or
-    the identity (uniform variant, ``sigma_half=None``). Returns ``(phi, eta)``:
-    unit-modulus ``phi`` (B, Nm) and the per-channel global complex ``eta`` (B,)
-    to apply to ``H_eq s`` at inference.
+    the identity (uniform variant, ``sigma_half=None``). Returns ``(phi, eta)``
+    with unit-modulus ``phi`` (B, Nm) and ``eta = 1`` (ones, kept for signature
+    compatibility -- no scale is computed or applied).
 
-    The single global ``eta`` supplies the one scale DOF the spectral objective
-    lacks; with it a unit-modulus ``phi`` matches ``W`` up to a gain, which clears
-    the ``sigma_min(W)`` accuracy bar for ``N_m >~ n_r*n_t`` (empirically ~teacher
-    accuracy at ``N_m=256``). Still ``s``-free: only the channel and the data
-    covariance (via ``sigma_half``) enter, never the individual image.
+    This assumes ``W`` is trained so ``||W||_F = tau ~= ||H_eq||_F`` (see §6.3), so
+    the RIS realizes ``H_eq ~= W`` directly with no receiver gain. (The earlier
+    variant computed a global complex ``eta = <H_eq,W>/||H_eq||^2``; that is now
+    commented out in the body.) ``s``-free: only the channel and, optionally, the
+    data covariance (via ``sigma_half``) enter, never the individual image.
     """
     H_1 = H_1.detach()
     H_2 = H_2.detach()
@@ -979,36 +978,47 @@ def _optimize_phi_frob(W, H_1, H_2, n_m, sigma_half=None, iters=100, step_size=0
     theta = torch.randn((B, n_m), device=H_1.device, requires_grad=True)
     optimizer = torch.optim.Adam([theta], lr=step_size)
 
-    def _eta_resid(phi):
+    def _resid(phi):
         H_eq = torch.bmm(H_2, torch.bmm(torch.diag_embed(phi), H_1))   # (B,Nr,Nt)
         A = H_eq if S is None else torch.matmul(H_eq, S)
         Bt = W if S is None else torch.matmul(W, S)
-        num = (A.conj() * Bt).sum(dim=(-2, -1))
-        den = (A.abs() ** 2).sum(dim=(-2, -1)).clamp_min(1e-8)
-        eta = num / den                                               # (B,) complex
-        return eta, Bt - eta.view(-1, 1, 1) * A
+        # eta == 1 by design: W is trained so ||W||_F = tau ~= ||H_eq||_F, so we
+        # minimize ||W - H_eq|| directly and NEVER compute a scale. (The old global
+        # complex eta = <H_eq,W>/||H_eq||^2 is commented out.)
+        # num = (A.conj() * Bt).sum(dim=(-2, -1))
+        # den = (A.abs() ** 2).sum(dim=(-2, -1)).clamp_min(1e-8)
+        # eta = num / den                                               # (B,) complex
+        return Bt - A
 
     with torch.enable_grad():
         for _ in range(iters):
             phi = torch.exp(1j * theta)
-            _, resid = _eta_resid(phi)
-            loss = torch.linalg.norm(resid, dim=(-2, -1)).mean()
+            loss = torch.linalg.norm(_resid(phi), dim=(-2, -1)).mean()
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
 
     phi = torch.exp(1j * theta).detach()
-    eta, _ = _eta_resid(phi)
+    eta = torch.ones(B, dtype=phi.dtype, device=phi.device)           # eta == 1
     return phi, eta.detach()
 
 
 def _phi_label(phi_spectral=False, phi_frob=False, phi_weighted=False):
     """Short banner tag naming the non-default wireless phi objective (or '')."""
     if phi_spectral:
-        return " | phi=spectral ||W-H||_2"
+        return " | +phi=spectral ||W-H||_2"
     if phi_frob:
-        return " | phi=frob ||W-eta*H||_F" + (" (Sigma_s-weighted)" if phi_weighted else "")
+        return " | +phi=frob ||W-eta*H||_F" + (" (Sigma_s-weighted)" if phi_weighted else "")
     return ""
+
+
+def _phi_extra_name(phi_spectral=False, phi_frob=False, phi_weighted=False):
+    """Short column name for the EXTRA operator-matching curve in sweeps."""
+    if phi_spectral:
+        return "spectral"
+    if phi_frob:
+        return "frob-w" if phi_weighted else "frob"
+    return "extra"
 
 
 def _complex_W_from_linear(model):
@@ -1185,10 +1195,11 @@ def wireless_forward(model, x, H_1_all, H_2_all, snr_db, device, phi_iters,
     Default phi solver is real-AGC MSE (``_optimize_phi_agc_mse``). Pass
     ``phi_cosine=True`` for the older cosine-similarity Adam path;
     ``phi_spectral=True`` to minimize ``||W - H2 diag(phi) H1||_2`` (no ``s``); or
-    ``phi_frob=True`` to minimize the Frobenius error ``min_eta ||W - eta H_eq||_F``
-    with a global scale ``eta`` (``phi_weighted=True`` weights it by ``Sigma_s^{1/2}``).
-    The ``frob`` path applies its own global ``eta`` instead of per-image AGC; all
-    other paths share the noise + real-AGC receive chain. Only phi differs.
+    ``phi_frob=True`` to minimize the Frobenius error ``||W - H_eq||_F`` with
+    ``eta == 1`` / no receiver gain (``phi_weighted=True`` weights it by
+    ``Sigma_s^{1/2}``). The ``frob`` path applies ``phi`` raw and assumes ``W`` was
+    trained so ``||W||_F = tau`` (see §6.3), so ``H_eq ~= W`` directly. The spectral
+    path uses the raw output (no AGC); all other paths use real AGC.
 
     If `H_1_b` / `H_2_b` are provided (batch channel tensors), they are used as-is;
     otherwise channels are sampled randomly from `H_1_all` / `H_2_all`.
@@ -1225,14 +1236,15 @@ def wireless_forward(model, x, H_1_all, H_2_all, snr_db, device, phi_iters,
     H_1_opt = H_1_b[_blk].contiguous()
     H_2_opt = H_2_b[_blk].contiguous()
     # === END BLOCK-CHANNEL-FOR-PHI-OPT ============================================
-    eta_frob = None
     if phi_spectral:
         W = _complex_W_from_linear(model)
         phi = _optimize_phi_spectral(W, H_1_opt, H_2_opt, n_m, iters=phi_iters)
     elif phi_frob:
         W = _complex_W_from_linear(model)
         sigma_half = _sigma_half_from_batch(s) if phi_weighted else None
-        phi, eta_frob = _optimize_phi_frob(
+        # eta == 1 by design: _optimize_phi_frob minimizes ||W - H_eq||_F directly
+        # (no eta computed), so phi is already aligned to W. Use it raw, no gain.
+        phi, _ = _optimize_phi_frob(
             W, H_1_opt, H_2_opt, n_m, sigma_half=sigma_half, iters=phi_iters)
     elif phi_cosine:
         phi = _optimize_phi_gd(s, y_learned, H_1_b, H_2_opt, n_m, iters=phi_iters)
@@ -1248,13 +1260,11 @@ def wireless_forward(model, x, H_1_all, H_2_all, snr_db, device, phi_iters,
         w = torch.randn_like(torch.view_as_real(y_ris_raw)) * math.sqrt(float(abs_sigma2) / 2.0)
         y_ris = y_ris_raw + torch.view_as_complex(w)
 
-    # Scale-match to target. The frob path applies its own single global complex
-    # eta (s-free, from _optimize_phi_frob); the spectral path uses the raw operator
-    # output (AGC intentionally disabled); every other path uses real positive AGC
-    # (magnitude only).
-    if phi_frob:
-        y_ris = eta_frob.view(-1, 1) * y_ris
-    elif not phi_spectral:
+    # Scale-match to target. The frob path uses eta == 1 (no gain): W is trained so
+    # |eta| ~= 1 and the phase gauge is already folded into phi above. The spectral
+    # path uses the raw operator output (AGC intentionally disabled); every other
+    # path uses real positive AGC (magnitude only).
+    if not (phi_spectral or phi_frob):
         y_ris = _norm_match_to_target(y_ris, y_learned)
 
     # The operator-matching paths (spectral/frob) target the pre-BN complex W, so if
@@ -1395,8 +1405,8 @@ def evaluate_wireless(model, x, y, H_1_all, H_2_all, snr_db, device, phi_iters,
 
     Default phi is AGC-MSE. ``phi_cosine=True`` uses cosine GD instead.
     ``phi_spectral=True`` minimizes the spectral norm ``||W - H_eq||_2``.
-    ``phi_frob=True`` minimizes ``min_eta ||W - eta H_eq||_F`` (uniform) or, with
-    ``phi_weighted=True``, the ``Sigma_s``-weighted Frobenius error.
+    ``phi_frob=True`` minimizes ``||W - H_eq||_F`` with ``eta == 1`` (uniform) or,
+    with ``phi_weighted=True``, the ``Sigma_s``-weighted Frobenius error.
     """
     model.eval()
     y = y.to(device)
@@ -2528,7 +2538,8 @@ def evaluate_kappa_sweep(model, x_te, y_te, teacher_acc, kappas, device,
                          n_m=None, inter_label="RIS",
                          do_wireless=True, do_airfc=False,
                          airfc_n_m=None, airfc_phi_iters=None,
-                         dataset=DEFAULT_DATASET, phi_cosine=False):
+                         dataset=DEFAULT_DATASET, phi_cosine=False,
+                         phi_frob=False, phi_weighted=False):
     """Sweep a single teacher's wireless RIS / AirFC across Ricean kappa.
 
     - teacher_acc: fixed digital bound (passed in).
@@ -2536,16 +2547,18 @@ def evaluate_kappa_sweep(model, x_te, y_te, teacher_acc, kappas, device,
     - AirFC: P/Phi/U AO; requires --inter linear.
     - SimNet E2E: optional list of ``(label, CifarSimCNN)`` (each own channel pool).
     - ``phi_cosine``: also evaluate Linear RIS with cosine GD on the same channels.
+    - ``phi_frob``: also evaluate the s-free frob RIS (eta=1) as an extra curve.
 
     Returns list of
     ``(kappa, teacher_acc, ris_acc_or_nan, sim_accs_tuple, airfc_acc_or_nan,
-    ris_cosine_acc_or_nan)``.
+    ris_cosine_acc_or_nan, ris_frob_acc_or_nan)``.
     """
     n_m = int(model.n_m if n_m is None else n_m)
     airfc_n_m = int(n_m if airfc_n_m is None else airfc_n_m)
     airfc_phi_iters = int(phi_iters if airfc_phi_iters is None else airfc_phi_iters)
     sim_models = list(sim_models or [])
     do_phi_cosine = bool(phi_cosine) and bool(do_wireless)
+    do_phi_frob = bool(phi_frob) and bool(do_wireless)
     results = []
     for kappa in kappas:
         print(
@@ -2555,6 +2568,7 @@ def evaluate_kappa_sweep(model, x_te, y_te, teacher_acc, kappas, device,
         )
         ris = float("nan")
         ris_cosine = float("nan")
+        ris_frob = float("nan")
         airfc_acc = float("nan")
         airfc_res = float("nan")
         if do_wireless or do_airfc:
@@ -2571,6 +2585,11 @@ def evaluate_kappa_sweep(model, x_te, y_te, teacher_acc, kappas, device,
                     ris_cosine = evaluate_wireless(
                         model, x_te, y_te, H_1_wl, H_2_wl, snr_db, device, phi_iters,
                         channel_indices=ch_wl, phi_cosine=True,
+                    )
+                if do_phi_frob:
+                    ris_frob = evaluate_wireless(
+                        model, x_te, y_te, H_1_wl, H_2_wl, snr_db, device, phi_iters,
+                        channel_indices=ch_wl, phi_frob=True, phi_weighted=phi_weighted,
                     )
             if do_airfc:
                 airfc_acc, airfc_res = evaluate_airfc(
@@ -2594,6 +2613,8 @@ def evaluate_kappa_sweep(model, x_te, y_te, teacher_acc, kappas, device,
             parts.append(f"{inter_label} RIS={ris:.2f}%")
         if do_phi_cosine:
             parts.append(f"RIS cosine={ris_cosine:.2f}%")
+        if do_phi_frob:
+            parts.append(f"RIS frob={ris_frob:.2f}%")
         if do_airfc:
             parts.append(f"AirFC={airfc_acc:.2f}% (relF={airfc_res:.3f})")
         for (label, _m), acc in zip(sim_models, sim_accs):
@@ -2608,6 +2629,7 @@ def evaluate_kappa_sweep(model, x_te, y_te, teacher_acc, kappas, device,
                 sim_accs,
                 float(airfc_acc),
                 float(ris_cosine),
+                float(ris_frob),
             )
         )
     return results
@@ -2808,12 +2830,14 @@ def plot_n_m_sweep_mse(n_ms, nmse_agc, nmse_mrt, nmse_ls, free_opt, phys_opt,
 
 def plot_kappa_sweep(kappas, teacher_acc, ris_accs=None, path=None,
                      simnet_accs=None, airfc_accs=None, snr_db=None,
-                     inter_label="RIS", simnet_series=None, ris_cosine_accs=None):
+                     inter_label="RIS", simnet_series=None, ris_cosine_accs=None,
+                     ris_frob_accs=None):
     """Plot teacher bound + optional wireless RIS / AirFC / SimNet vs log10(1/kappa).
 
     ``simnet_series`` is ``[(label, accs), ...]``. A single 1-D ``simnet_accs``
     is treated as one curve labeled ``E2E``. ``ris_cosine_accs`` is the optional
-    cosine-phi Linear RIS curve (``--phi_cosine``). Default ``ris_accs`` is AGC-MSE.
+    cosine-phi Linear RIS curve (``--phi_cosine``); ``ris_frob_accs`` the s-free
+    frob curve (``--phi_frob``). Default ``ris_accs`` is AGC-MSE.
     """
     plt = _matplotlib_pyplot()
     inv_kappa = 1.0 / np.asarray(kappas, dtype=np.float64)
@@ -2835,6 +2859,11 @@ def plot_kappa_sweep(kappas, teacher_acc, ris_accs=None, path=None,
         if np.isfinite(ris_cosine_accs).any():
             ax.plot(x_values, ris_cosine_accs, marker="^", color="C4",
                     label="RIS cosine")
+    if ris_frob_accs is not None:
+        ris_frob_accs = np.asarray(ris_frob_accs, dtype=np.float64)[order]
+        if np.isfinite(ris_frob_accs).any():
+            ax.plot(x_values, ris_frob_accs, marker="s", color="C0",
+                    label="RIS frob (s-free)")
     if airfc_accs is not None:
         airfc_accs = np.asarray(airfc_accs, dtype=np.float64)[order]
         if np.isfinite(airfc_accs).any():
@@ -2872,7 +2901,9 @@ def evaluate_snr_sweep(model, x_te, y_te, snrs, device, channel_type, kappa,
     ``sim_models`` is an optional list of ``(label, CifarSimCNN)``.
 
     Returns list of (snr_db, teacher_acc, wireless_acc_or_nan, sim_accs_tuple,
-    airfc_acc_or_nan).
+    airfc_acc_or_nan, extra_acc_or_nan). ``wireless_acc`` is always the legacy
+    per-image AGC-MSE phi; ``extra_acc`` is the operator-matching phi
+    (spectral/frob) when requested, added as an extra curve (else NaN).
     """
     n_m = int(model.n_m if n_m is None else n_m)
     airfc_n_m = n_m if airfc_n_m is None else int(airfc_n_m)
@@ -2907,13 +2938,22 @@ def evaluate_snr_sweep(model, x_te, y_te, snrs, device, channel_type, kappa,
         model.snr_db = snr
         teacher_acc = evaluate(model, x_te, y_te, device)
         wireless_acc = float("nan")
+        extra_acc = float("nan")
         airfc_acc = float("nan")
         if do_wireless:
+            # Legacy wireless column is ALWAYS the default per-image AGC-MSE phi.
             wireless_acc = evaluate_wireless(
                 model, x_te, y_te, H_1_wl, H_2_wl, snr, device, phi_iters,
-                channel_indices=ch_wl, phi_spectral=phi_spectral,
-                phi_frob=phi_frob, phi_weighted=phi_weighted,
+                channel_indices=ch_wl,
             )
+            # When an operator-matching phi (spectral/frob) is requested, add it as
+            # an EXTRA column alongside legacy (same channel pool), not instead of it.
+            if phi_spectral or phi_frob:
+                extra_acc = evaluate_wireless(
+                    model, x_te, y_te, H_1_wl, H_2_wl, snr, device, phi_iters,
+                    channel_indices=ch_wl, phi_spectral=phi_spectral,
+                    phi_frob=phi_frob, phi_weighted=phi_weighted,
+                )
         if do_airfc:
             airfc_acc = evaluate_airfc(
                 model, x_te, y_te, H_1_af, H_2_af, snr, device, airfc_phi_iters,
@@ -2924,9 +2964,12 @@ def evaluate_snr_sweep(model, x_te, y_te, snrs, device, channel_type, kappa,
                 sim_models, sim_pools, x_te, y_te, device, snr_db=snr,
             )
         ) if sim_models else ()
+        extra_name = _phi_extra_name(phi_spectral, phi_frob, phi_weighted)
         parts = [f"teacher={teacher_acc:.2f}%"]
         if do_wireless:
-            parts.append(f"wireless={wireless_acc:.2f}%")
+            parts.append(f"wireless(legacy)={wireless_acc:.2f}%")
+            if phi_spectral or phi_frob:
+                parts.append(f"{extra_name}={extra_acc:.2f}%")
         if do_airfc:
             parts.append(f"AirFC={airfc_acc:.2f}%")
         for (label, _m), acc in zip(sim_models, sim_accs):
@@ -2939,6 +2982,7 @@ def evaluate_snr_sweep(model, x_te, y_te, snrs, device, channel_type, kappa,
                 float(wireless_acc),
                 sim_accs,
                 float(airfc_acc),
+                float(extra_acc),
             )
         )
     model.snr_db = prev_teacher_snr
@@ -3041,11 +3085,13 @@ def plot_n_m_sweep(n_ms, teacher_acc, wireless_accs, airfc_accs, path=None):
 
 
 def plot_snr_sweep(snrs, teacher_accs, wireless_accs=None, path=None, simnet_accs=None,
-                   airfc_accs=None, kappa=None, simnet_series=None):
+                   airfc_accs=None, kappa=None, simnet_series=None,
+                   extra_accs=None, extra_label="frob"):
     """Show or optionally save accuracy vs SNR (dB).
 
     ``simnet_series`` is ``[(label, accs), ...]``. A single 1-D ``simnet_accs``
-    is treated as one curve labeled ``SimNet E2E``.
+    is treated as one curve labeled ``SimNet E2E``. ``extra_accs`` is an optional
+    extra operator-matching curve (spectral/frob) plotted alongside legacy wireless.
     """
     plt = _matplotlib_pyplot()
     x_values = np.asarray(snrs, dtype=np.float64)
@@ -3060,7 +3106,12 @@ def plot_snr_sweep(snrs, teacher_accs, wireless_accs=None, path=None, simnet_acc
         wireless_accs = np.asarray(wireless_accs, dtype=np.float64)[order]
         if np.isfinite(wireless_accs).any():
             ax.plot(x_values, wireless_accs, marker="o", color="C0",
-                    label="wireless RIS")
+                    label="wireless RIS (legacy AGC-MSE)")
+    if extra_accs is not None:
+        extra_accs = np.asarray(extra_accs, dtype=np.float64)[order]
+        if np.isfinite(extra_accs).any():
+            ax.plot(x_values, extra_accs, marker="s", color="C3",
+                    label=f"wireless RIS ({extra_label}, s-free)")
     if airfc_accs is not None:
         airfc_accs = np.asarray(airfc_accs, dtype=np.float64)[order]
         if np.isfinite(airfc_accs).any():
@@ -3565,11 +3616,14 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
         if not do_wireless_sweep and not do_airfc_sweep and not has_sim:
             print("  kappa sweep: nothing to evaluate "
                   "(enable --wireless / --airfc / --simnet)")
+        do_phi_frob_k = do_wireless_sweep and phi_frob
         extras = []
         if do_wireless_sweep:
             extras.append(f"{inter_name} RIS")
         if do_wireless_sweep and phi_cosine:
             extras.append("RIS cosine")
+        if do_phi_frob_k:
+            extras.append("RIS frob")
         if do_airfc_sweep:
             extras.append("AirFC")
         extras.extend(sim_labels)
@@ -3585,6 +3639,7 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
             do_wireless=do_wireless_sweep, do_airfc=do_airfc_sweep,
             airfc_n_m=airfc_n_m, airfc_phi_iters=airfc_phi_iters,
             dataset=dataset, phi_cosine=phi_cosine,
+            phi_frob=phi_frob, phi_weighted=phi_weighted,
         )
         print(f"{inter_name} teacher : {acc:.2f}%")
         headers = ["kappa", "1/kappa"]
@@ -3592,11 +3647,14 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
             headers.append(f"{inter_name} RIS")
         if do_wireless_sweep and phi_cosine:
             headers.append("RIS cosine")
+        if do_phi_frob_k:
+            headers.append("RIS frob")
         if do_airfc_sweep:
             headers.append("AirFC")
         headers.extend(sim_labels)
         print("\n   " + " | ".join(f"{h:>10}" for h in headers))
-        for kappa_value, _, ris, sweep_sim_accs, sweep_airfc_acc, sweep_cos in sweep_results:
+        for (kappa_value, _, ris, sweep_sim_accs, sweep_airfc_acc, sweep_cos,
+             sweep_frob) in sweep_results:
             cols = [
                 f"{kappa_value:10g}",
                 f"{1.0 / kappa_value:10.4f}",
@@ -3605,6 +3663,8 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
                 cols.append(f"{ris:9.2f}%")
             if do_wireless_sweep and phi_cosine:
                 cols.append(f"{sweep_cos:9.2f}%")
+            if do_phi_frob_k:
+                cols.append(f"{sweep_frob:9.2f}%")
             if do_airfc_sweep:
                 cols.append(f"{sweep_airfc_acc:9.2f}%")
             for acc_i in sweep_sim_accs:
@@ -3622,6 +3682,9 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
                 [row[5] for row in sweep_results]
                 if (do_wireless_sweep and phi_cosine) else None
             )
+            ris_frob_accs = (
+                [row[6] for row in sweep_results] if do_phi_frob_k else None
+            )
             sweep_plot_path = (
                 os.path.join(
                     plot_dir,
@@ -3633,6 +3696,7 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
                 kappas, acc, ris_accs=ris_accs, path=sweep_plot_path,
                 airfc_accs=airfc_accs, snr_db=snr_db, inter_label=inter_name,
                 simnet_series=simnet_series, ris_cosine_accs=ris_cosine_accs,
+                ris_frob_accs=ris_frob_accs,
             )
 
     if snr_sweep is not None:
@@ -3655,22 +3719,29 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
             dataset=dataset, phi_spectral=phi_spectral,
             phi_frob=phi_frob, phi_weighted=phi_weighted,
         )
+        want_extra = do_wireless_sweep and (phi_spectral or phi_frob)
+        extra_name = _phi_extra_name(phi_spectral, phi_frob, phi_weighted)
         hdr = ["SNR(dB)", "teacher acc"]
         if do_wireless_sweep:
-            hdr.append("wireless acc")
+            hdr.append("wireless(legacy)")
+            if want_extra:
+                hdr.append(f"{extra_name} acc")
         if do_airfc_sweep:
             hdr.append("AirFC acc")
         hdr.extend(sim_labels)
         print("\n   " + " | ".join(hdr))
         for (
-            snr_value, teacher_acc, sweep_wireless_acc, sweep_sim_accs, sweep_airfc_acc,
+            snr_value, teacher_acc, sweep_wireless_acc, sweep_sim_accs,
+            sweep_airfc_acc, sweep_extra_acc,
         ) in sweep_results:
             cols = [
                 f"{snr_value:9g}",
                 f"{teacher_acc:11.2f}%",
             ]
             if do_wireless_sweep:
-                cols.append(f"{sweep_wireless_acc:12.2f}%")
+                cols.append(f"{sweep_wireless_acc:16.2f}%")
+                if want_extra:
+                    cols.append(f"{sweep_extra_acc:{len(extra_name)+4}.2f}%")
             if do_airfc_sweep:
                 cols.append(f"{sweep_airfc_acc:9.2f}%")
             for acc_i in sweep_sim_accs:
@@ -3680,6 +3751,7 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
             snrs = [row[0] for row in sweep_results]
             teacher_accs = [row[1] for row in sweep_results]
             wireless_accs = [row[2] for row in sweep_results] if do_wireless_sweep else None
+            extra_accs = [row[5] for row in sweep_results] if want_extra else None
             simnet_series = [
                 (lab, [row[3][i] for row in sweep_results])
                 for i, lab in enumerate(sim_labels)
@@ -3697,6 +3769,7 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
                 path=sweep_plot_path,
                 airfc_accs=airfc_accs, kappa=kappa,
                 simnet_series=simnet_series,
+                extra_accs=extra_accs, extra_label=extra_name,
             )
 
     if n_m_sweep is not None and mse:
@@ -4377,8 +4450,9 @@ if __name__ == "__main__":
     parser.add_argument("--phi_frob", type=str, nargs="?", const="true",
                         default="false", choices=["true", "false"],
                         help="Wireless phi minimizes the Frobenius operator error "
-                             "min_eta ||W - eta H_eq||_F with a global complex scale "
-                             "eta (s-free; reaches teacher accuracy at N_m>~n_r*n_t). "
+                             "||W - H_eq||_F with eta=1 (no receiver gain; s-free). "
+                             "Added as an EXTRA curve alongside legacy in sweeps. "
+                             "Assumes W trained so ||W||_F=tau (--n_m must match). "
                              "Bare --phi_frob means true.")
     parser.add_argument("--phi_weighted", type=str, nargs="?", const="true",
                         default="false", choices=["true", "false"],
