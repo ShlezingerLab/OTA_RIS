@@ -1006,7 +1006,8 @@ def _sigma_half_from_batch(s):
     return (U * ev.sqrt()) @ U.mH
 
 
-def _optimize_phi_frob(W, H_1, H_2, n_m, sigma_half=None, iters=100, step_size=0.1):
+def _optimize_phi_frob(W, H_1, H_2, n_m, sigma_half=None, iters=100, step_size=0.1,
+                       opt_batch=1):
     """Match phi by the Frobenius operator error, with ``eta == 1`` (no gain).
 
     Minimizes over unit-modulus ``phi``::
@@ -1018,11 +1019,11 @@ def _optimize_phi_frob(W, H_1, H_2, n_m, sigma_half=None, iters=100, step_size=0
     with unit-modulus ``phi`` (B, Nm) and ``eta = 1`` (ones, kept for signature
     compatibility -- no scale is computed or applied).
 
-    This assumes ``W`` is trained so ``||W||_F = tau ~= ||H_eq||_F`` (see §6.3), so
-    the RIS realizes ``H_eq ~= W`` directly with no receiver gain. (The earlier
-    variant computed a global complex ``eta = <H_eq,W>/||H_eq||^2``; that is now
-    commented out in the body.) ``s``-free: only the channel and, optionally, the
-    data covariance (via ``sigma_half``) enter, never the individual image.
+    ``opt_batch`` is how many consecutive channel rows share one ``phi``.
+    ``1`` (default) is one phi per realization. A larger value minimizes the
+    mean residual of that group with a single phi; a short final group keeps
+    its own phi. ``s``-free: only the channel and, optionally, the data
+    covariance (via ``sigma_half``) enter, never the individual image.
     """
     H_1 = H_1.detach()
     H_2 = H_2.detach()
@@ -1030,8 +1031,18 @@ def _optimize_phi_frob(W, H_1, H_2, n_m, sigma_half=None, iters=100, step_size=0
     if W.dim() == 2:
         W = W.unsqueeze(0)
     B = H_1.size(0)
+    opt_batch = 1 if opt_batch is None else int(opt_batch)
+    if opt_batch < 1:
+        raise ValueError("--opt_batch must be a positive integer")
     S = None if sigma_half is None else sigma_half.detach()
-    theta = torch.randn((B, n_m), device=H_1.device, requires_grad=True)
+    share = opt_batch > 1 and B > 1
+    if share:
+        group = torch.arange(B, device=H_1.device) // opt_batch
+        n_phi = int(group[-1].item()) + 1
+        theta = torch.randn((n_phi, n_m), device=H_1.device, requires_grad=True)
+    else:
+        group = None
+        theta = torch.randn((B, n_m), device=H_1.device, requires_grad=True)
     optimizer = torch.optim.Adam([theta], lr=step_size)
 
     def _resid(phi):
@@ -1046,15 +1057,30 @@ def _optimize_phi_frob(W, H_1, H_2, n_m, sigma_half=None, iters=100, step_size=0
         # eta = num / den                                               # (B,) complex
         return Bt - A
 
+    def _phi():
+        phase = torch.exp(1j * theta)
+        if group is None:
+            return phase
+        return phase[group]
+
     with torch.enable_grad():
         for _ in range(iters):
-            phi = torch.exp(1j * theta)
-            loss = torch.linalg.norm(_resid(phi), dim=(-2, -1)).mean()
+            per = torch.linalg.norm(_resid(_phi()), dim=(-2, -1))
+            if group is None:
+                loss = per.mean()
+            else:
+                # Sum of per-group means: each shared phi sees the same Adam
+                # step it would if that group were optimized alone.
+                sums = torch.zeros(theta.size(0), device=per.device, dtype=per.dtype)
+                counts = torch.zeros_like(sums)
+                sums.scatter_add_(0, group, per)
+                counts.scatter_add_(0, group, torch.ones_like(per))
+                loss = (sums / counts).sum()
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
 
-    phi = torch.exp(1j * theta).detach()
+    phi = _phi().detach()
     eta = torch.ones(B, dtype=phi.dtype, device=phi.device)           # eta == 1
     return phi, eta.detach()
 
@@ -1242,11 +1268,25 @@ def make_ris_channel_pools(n_t, n_r, n_m, device, channel_type, kappa,
     return H_1_all.to(device), H_2_all.to(device)
 
 
+def _frob_eta(n_m, n_t, n_r, eta):
+    """Positive divisor of the Frobenius cascade.
+
+    ``eta is None`` selects ``sqrt(N_t N_r N_m)``. A passed value is used as-is;
+    ``1`` leaves ``H`` unscaled.
+    """
+    if eta is None:
+        return math.sqrt(float(n_m) * float(n_t) * float(n_r))
+    eta = float(eta)
+    if eta <= 0.0:
+        raise ValueError("--eta must be positive")
+    return eta
+
+
 def wireless_forward(model, x, H_1_all, H_2_all, snr_db, device, phi_iters,
                      H_1_b=None, H_2_b=None, return_parts=False, abs_sigma2=None,
                      phi_cosine=False, phi_cosine_s=False, phi_cos_numerator=False,
                      phi_spectral=False, phi_frob=False, phi_weighted=False,
-                     h_frob2=None, cos_sim=None):
+                     h_frob2=None, cos_sim=None, eta=None, opt_batch=1):
     """RIS-channel logits: encoder -> H_2 diag(phi) H_1 (replaces `linear`) -> decoder.
 
     Default phi solver is real-AGC MSE (``_optimize_phi_agc_mse``). Pass
@@ -1303,10 +1343,14 @@ def wireless_forward(model, x, H_1_all, H_2_all, snr_db, device, phi_iters,
     elif phi_frob:
         W = _complex_W_from_linear(model)
         sigma_half = _sigma_half_from_batch(s) if phi_weighted else None
-        # eta == 1 by design: _optimize_phi_frob minimizes ||W - H_eq||_F directly
-        # (no eta computed), so phi is already aligned to W. Use it raw, no gain.
+        # Divide the cascade by eta before the loss. Default eta is
+        # sqrt(N_m N_r N_t); --eta 1 leaves H unscaled. The ones returned by
+        # _optimize_phi_frob are the unused least-squares gain.
+        frob_eta = _frob_eta(n_m, model.n_t, model.n_r, eta)
+        H_2_opt = H_2_opt / frob_eta
         phi, _ = _optimize_phi_frob(
-            W, H_1_opt, H_2_opt, n_m, sigma_half=sigma_half, iters=phi_iters)
+            W, H_1_opt, H_2_opt, n_m, sigma_half=sigma_half, iters=phi_iters,
+            opt_batch=opt_batch)
     elif phi_cos_numerator:
         W = _complex_W_from_linear(model)
         phi = _phi_cos_numerator(W, H_1_opt, H_2_opt)
@@ -1319,10 +1363,15 @@ def wireless_forward(model, x, H_1_all, H_2_all, snr_db, device, phi_iters,
         phi = _optimize_phi_agc_mse(s, y_learned, H_1_opt, H_2_opt, n_m, iters=phi_iters)
     H_1_s = torch.bmm(H_1_b, s.unsqueeze(-1)).squeeze(-1)              # (B, Nm)  TRUE channel
     y_ris_raw = torch.bmm(H_2_b, (H_1_s * phi).unsqueeze(-1)).squeeze(-1)  # (B, Nr) = A phi, TRUE channel
+    if phi_frob:
+        y_ris_raw = y_ris_raw / _frob_eta(n_m, model.n_t, model.n_r, eta)
     report_op_cos = bool(phi_cosine or phi_cos_numerator)
     if h_frob2 is not None or (cos_sim is not None and report_op_cos):
         # ||H_eq||_F^2 and operator cosine use H_eq = H2 diag(phi) H1, before noise/AGC.
+        # On the frob path this is the decoder-entry operator H/eta.
         H_eq = torch.bmm(H_2_b, H_1_b * phi.unsqueeze(-1))
+        if phi_frob:
+            H_eq = H_eq / _frob_eta(n_m, model.n_t, model.n_r, eta)
         if h_frob2 is not None:
             h_frob2.append(H_eq.abs().pow(2).sum(dim=(-2, -1)).detach())
         if cos_sim is not None and report_op_cos:
@@ -1484,7 +1533,8 @@ def evaluate_wireless(model, x, y, H_1_all, H_2_all, snr_db, device, phi_iters,
                       batch_size=500, channel_indices=None, phi_cosine=False,
                       phi_cosine_s=False, phi_cos_numerator=False,
                       phi_spectral=False, phi_frob=False,
-                      phi_weighted=False, return_h_energy=False):
+                      phi_weighted=False, return_h_energy=False, eta=None,
+                      opt_batch=1):
     """Test accuracy (%) of the wireless RIS path.
 
     If `channel_indices` has shape (N,) matching `x`, each test sample uses that
@@ -1514,25 +1564,32 @@ def evaluate_wireless(model, x, y, H_1_all, H_2_all, snr_db, device, phi_iters,
     correct, total = 0, 0
     h_chunks = [] if return_h_energy else None
     cos_chunks = [] if return_h_energy else None
-    for start in range(0, x.size(0), batch_size):
-        xb = x[start:start + batch_size]
-        yb = y[start:start + batch_size]
+    opt_batch = 1 if opt_batch is None else int(opt_batch)
+    chunk = int(batch_size)
+    if phi_frob and opt_batch > 1:
+        # Keep each shared-phi group inside one optimizer call.
+        chunk = opt_batch if chunk < opt_batch else (chunk // opt_batch) * opt_batch
+    for start in range(0, x.size(0), chunk):
+        xb = x[start:start + chunk]
+        yb = y[start:start + chunk]
         if channel_indices is None:
             logits = wireless_forward(
                 model, xb, H_1_all, H_2_all, snr_db, device, phi_iters,
                 phi_cosine=phi_cosine, phi_cosine_s=phi_cosine_s,
                 phi_cos_numerator=phi_cos_numerator, phi_spectral=phi_spectral,
                 phi_frob=phi_frob, phi_weighted=phi_weighted,
-                h_frob2=h_chunks, cos_sim=cos_chunks)
+                h_frob2=h_chunks, cos_sim=cos_chunks, eta=eta,
+                opt_batch=opt_batch)
         else:
-            ch = channel_indices[start:start + batch_size]
+            ch = channel_indices[start:start + chunk]
             logits = wireless_forward(
                 model, xb, H_1_all, H_2_all, snr_db, device, phi_iters,
                 H_1_b=H_1_all[ch], H_2_b=H_2_all[ch], phi_cosine=phi_cosine,
                 phi_cosine_s=phi_cosine_s, phi_cos_numerator=phi_cos_numerator,
                 phi_spectral=phi_spectral,
                 phi_frob=phi_frob, phi_weighted=phi_weighted,
-                h_frob2=h_chunks, cos_sim=cos_chunks,
+                h_frob2=h_chunks, cos_sim=cos_chunks, eta=eta,
+                opt_batch=opt_batch,
             )
         correct += (logits.argmax(1) == yb).sum().item()
         total += yb.size(0)
@@ -2642,7 +2699,8 @@ def evaluate_kappa_sweep(model, x_te, y_te, teacher_acc, kappas, device,
                          do_wireless=True, do_airfc=False,
                          airfc_n_m=None, airfc_phi_iters=None,
                          dataset=DEFAULT_DATASET, phi_cosine=False,
-                         phi_cosine_s=False, phi_frob=False, phi_weighted=False):
+                         phi_cosine_s=False, phi_frob=False, phi_weighted=False,
+                         eta=None, opt_batch=1):
     """Sweep a single teacher's wireless RIS / AirFC across Ricean kappa.
 
     - teacher_acc: fixed digital bound (passed in).
@@ -2702,6 +2760,7 @@ def evaluate_kappa_sweep(model, x_te, y_te, teacher_acc, kappas, device,
                     ris_frob = evaluate_wireless(
                         model, x_te, y_te, H_1_wl, H_2_wl, snr_db, device, phi_iters,
                         channel_indices=ch_wl, phi_frob=True, phi_weighted=phi_weighted,
+                        eta=eta, opt_batch=opt_batch,
                     )
             if do_airfc:
                 airfc_acc, airfc_res = evaluate_airfc(
@@ -3011,7 +3070,7 @@ def evaluate_snr_sweep(model, x_te, y_te, snrs, device, channel_type, kappa,
                        n_m=None, airfc_n_m=None, airfc_phi_iters=None,
                        do_wireless=True, do_airfc=True,
                        dataset=DEFAULT_DATASET, phi_spectral=False,
-                       phi_frob=False, phi_weighted=False):
+                       phi_frob=False, phi_weighted=False, eta=None, opt_batch=1):
     """Evaluate teacher / wireless / AirFC / SimNet accuracy vs SNR at fixed kappa.
 
     Wireless uses `n_m`; AirFC uses `airfc_n_m`. Channel indices are
@@ -3073,7 +3132,8 @@ def evaluate_snr_sweep(model, x_te, y_te, snrs, device, channel_type, kappa,
                 extra_acc = evaluate_wireless(
                     model, x_te, y_te, H_1_wl, H_2_wl, snr, device, phi_iters,
                     channel_indices=ch_wl, phi_spectral=phi_spectral,
-                    phi_frob=phi_frob, phi_weighted=phi_weighted,
+                    phi_frob=phi_frob, phi_weighted=phi_weighted, eta=eta,
+                    opt_batch=opt_batch,
                 )
         if do_airfc:
             airfc_acc = evaluate_airfc(
@@ -3116,7 +3176,8 @@ def evaluate_n_m_sweep(model, x_te, y_te, teacher_acc, n_ms, device, snr_db,
                        airfc_phi_iters=None, dataset=DEFAULT_DATASET,
                        phi_spectral=False, do_airfc=False,
                        phi_frob=False, phi_weighted=False, phi_cosine=False,
-                       phi_cosine_s=False, phi_cos_numerator=False):
+                       phi_cosine_s=False, phi_cos_numerator=False, eta=None,
+                       opt_batch=1):
     """Evaluate teacher vs wireless RIS accuracy vs N_m.
 
     AirFC is included only when ``do_airfc`` is true (``--airfc true``).
@@ -3166,7 +3227,7 @@ def evaluate_n_m_sweep(model, x_te, y_te, teacher_acc, n_ms, device, snr_db,
             phi_cosine_s=use_cosine_s, phi_cos_numerator=use_numerator,
             phi_spectral=phi_spectral,
             phi_frob=phi_frob, phi_weighted=phi_weighted,
-            return_h_energy=True,
+            return_h_energy=True, eta=eta, opt_batch=opt_batch,
         )
         airfc_acc = float("nan")
         if do_airfc:
@@ -3185,9 +3246,10 @@ def evaluate_n_m_sweep(model, x_te, y_te, teacher_acc, n_ms, device, snr_db,
         c_gauss = math.sqrt(math.pi) / 2.0
         p_dim = model.n_t * model.n_r
         h_expected = (c_gauss * n_m) ** 2 + n_m * (p_dim - 1)
+        h_label = "E||H/eta||_F^2" if phi_frob else "E||H||_F^2"
         parts = [
             f"gap={abs(teacher_acc - wireless_acc):.2f}%",
-            f"E||H||_F^2={h_energy:.6e}",
+            f"{h_label}={h_energy:.6e}",
             f"expected ||H||_F^2={h_expected:.6e}",
             f"mean cos={mean_cos:.4f}",
         ]
@@ -3228,6 +3290,90 @@ def plot_n_m_sweep(n_ms, teacher_acc, wireless_accs, airfc_accs, path=None):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         fig.savefig(path, dpi=120, bbox_inches="tight")
         print(f"  saved N_m-sweep plot to: {path}")
+    _show_or_close_plot(plt, fig, path)
+
+
+def plot_phi_element_hist(angles, element, n_channels, path=None):
+    """Histogram of angle(phi_element) over one phi per channel realization."""
+    plt = _matplotlib_pyplot()
+    values = np.asarray(angles, dtype=np.float64)
+    fig, ax = plt.subplots(figsize=(7, 4))
+    ax.hist(values, bins=36, range=(-math.pi, math.pi), color="C0", edgecolor="white")
+    ax.set_xlim(-math.pi, math.pi)
+    ax.set_xticks([-math.pi, -math.pi / 2, 0, math.pi / 2, math.pi])
+    ax.set_xticklabels([r"$-\pi$", r"$-\pi/2$", r"$0$", r"$\pi/2$", r"$\pi$"])
+    ax.set_xlabel(rf"angle$(\phi_{{{int(element)}}})$")
+    ax.set_ylabel("count")
+    ax.set_title(rf"$\phi_{{{int(element)}}}$ over {int(n_channels)} channel realizations")
+    ax.grid(True, axis="y", alpha=0.3)
+    fig.tight_layout()
+    if path is not None:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fig.savefig(path, dpi=120, bbox_inches="tight")
+        print(f"  saved phi histogram to: {path}")
+    _show_or_close_plot(plt, fig, path)
+
+
+def phi_element_angles(model, H_1, H_2, phi_iters, eta, element=1, batch_size=256,
+                       opt_batch=1):
+    """Angle of one unit-modulus phi entry, one optimized phi per channel.
+
+    ``element`` is 1-based. Channels are the rows of ``H_1`` / ``H_2``. The
+    Frobenius solver and ``eta`` match ``wireless_forward`` with ``--phi_frob``.
+    """
+    element = int(element)
+    n_m = H_1.size(-2)
+    if element < 1 or element > n_m:
+        raise ValueError(f"phi element {element} is outside 1..{n_m}")
+    opt_batch = 1 if opt_batch is None else int(opt_batch)
+    frob_eta = _frob_eta(n_m, model.n_t, model.n_r, eta)
+    W = _complex_W_from_linear(model)
+    chunks = []
+    step = int(batch_size)
+    if opt_batch > 1:
+        step = opt_batch if step < opt_batch else (step // opt_batch) * opt_batch
+    for start in range(0, H_1.size(0), step):
+        H_1_b = H_1[start:start + step]
+        H_2_b = H_2[start:start + step] / frob_eta
+        phi, _ = _optimize_phi_frob(
+            W, H_1_b, H_2_b, n_m, iters=int(phi_iters), opt_batch=opt_batch)
+        chunks.append(torch.angle(phi[:, element - 1]).detach().cpu())
+    return torch.cat(chunks)
+
+
+def plot_h_energy_vs_nm(n_ms, h_energies, n_t, n_r, path=None, eta=None):
+    """E||H||_F^2 after Frobenius phi versus N_m.
+
+    The dashed curve is the random-phase energy of the scaled cascade,
+    ``N_t N_r N_m / eta^2``. ``eta is None`` means ``sqrt(N_t N_r N_m)``, so
+    that reference is 1.
+    """
+    plt = _matplotlib_pyplot()
+    x_values = np.asarray(n_ms, dtype=np.float64)
+    y_values = np.asarray(h_energies, dtype=np.float64)
+    order = np.argsort(x_values)
+    x_values = x_values[order]
+    y_values = y_values[order]
+    if eta is None:
+        random_phase = np.ones_like(x_values)
+        ref_label = r"random phase, $1$"
+    else:
+        random_phase = x_values * float(n_t) * float(n_r) / (float(eta) ** 2)
+        ref_label = r"$N_t N_r N_m / \eta^{2}$"
+
+    fig, ax = plt.subplots(figsize=(7, 4))
+    ax.plot(x_values, y_values, marker="o", color="C0", label=r"$\mathbb{E}\|H/\eta\|_F^2$")
+    ax.plot(x_values, random_phase, linestyle="--", color="black", label=ref_label)
+    ax.set_xlabel(r"$N_m$")
+    ax.set_ylabel(r"$\mathbb{E}\|H/\eta\|_F^2$")
+    ax.set_title(rf"Frobenius $\|H/\eta\|_F^2$ vs $N_m$ ($N_t={int(n_t)}$, $N_r={int(n_r)}$)")
+    ax.grid(True, alpha=0.3)
+    ax.legend()
+    fig.tight_layout()
+    if path is not None:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fig.savefig(path, dpi=120, bbox_inches="tight")
+        print(f"  saved ||H||_F^2 plot to: {path}")
     _show_or_close_plot(plt, fig, path)
 
 
@@ -3418,7 +3564,8 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
              airfc_debug=False, mse=False, mse_opt_subset=16,
              phi_cosine=False, phi_cosine_s=False, phi_cos_numerator=False,
              ls=False, phi_spectral=False,
-             phi_frob=False, phi_weighted=False):
+             phi_frob=False, phi_weighted=False, eta=None, phi_hist=None,
+             opt_batch=1):
     """Train (or load) the teacher net and return (test_acc, wireless_acc, simnet_acc).
 
     When `load_only=True`, skip training and load a saved checkpoint from
@@ -3638,6 +3785,32 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
 
     acc = evaluate(model, x_te, y_te, device)
 
+    if phi_hist is not None:
+        if not phi_frob:
+            raise ValueError("--phi_hist requires --phi_frob")
+        print(
+            f"\n=== phi_{int(phi_hist)} histogram | "
+            f"channels={num_channels_test} | N_m={n_m} | "
+            f"eta={_frob_eta(n_m, model.n_t, model.n_r, eta):.6g} ==="
+        )
+        H_1_hist, H_2_hist = make_ris_channel_pools(
+            model.n_t, model.n_r, n_m, device, channel_type, kappa,
+            num_channels=num_channels_test, apply_pathloss=True,
+        )
+        angles = phi_element_angles(
+            model, H_1_hist, H_2_hist, phi_iters, eta,
+            element=int(phi_hist), batch_size=batch_size, opt_batch=opt_batch,
+        )
+        hist_path = None
+        if save_plot_files and plot_dir is not None:
+            hist_path = os.path.join(
+                plot_dir,
+                f"{dataset}_phi{int(phi_hist)}_hist_nt{n_t}_nr{n_r}_nm{n_m}.png",
+            )
+        plot_phi_element_hist(angles.numpy(), int(phi_hist), angles.numel(), path=hist_path)
+        print(f"  plotted angle(phi_{int(phi_hist)}) over {angles.numel()} channels")
+        return acc, None, None
+
     sim_entries = []
     simnet_acc = None
     if use_simnet:
@@ -3789,7 +3962,8 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
             do_wireless=do_wireless_sweep, do_airfc=do_airfc_sweep,
             airfc_n_m=airfc_n_m, airfc_phi_iters=airfc_phi_iters,
             dataset=dataset, phi_cosine=phi_cosine, phi_cosine_s=phi_cosine_s,
-            phi_frob=phi_frob, phi_weighted=phi_weighted,
+            phi_frob=phi_frob, phi_weighted=phi_weighted, eta=eta,
+            opt_batch=opt_batch,
         )
         print(f"{inter_name} teacher : {acc:.2f}%")
         headers = ["kappa", "1/kappa"]
@@ -3875,7 +4049,8 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
             n_m=n_m, airfc_n_m=airfc_n_m, airfc_phi_iters=airfc_phi_iters,
             do_wireless=do_wireless_sweep, do_airfc=do_airfc_sweep,
             dataset=dataset, phi_spectral=phi_spectral,
-            phi_frob=phi_frob, phi_weighted=phi_weighted,
+            phi_frob=phi_frob, phi_weighted=phi_weighted, eta=eta,
+            opt_batch=opt_batch,
         )
         want_extra = do_wireless_sweep and (phi_spectral or phi_frob)
         extra_name = _phi_extra_name(phi_spectral, phi_frob, phi_weighted)
@@ -4011,17 +4186,19 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
             phi_spectral=phi_spectral, do_airfc=run_airfc,
             phi_frob=phi_frob, phi_weighted=phi_weighted,
             phi_cosine=phi_cosine, phi_cosine_s=phi_cosine_s,
-            phi_cos_numerator=phi_cos_numerator,
+            phi_cos_numerator=phi_cos_numerator, eta=eta,
+            opt_batch=opt_batch,
         )
         print(f"teacher : {acc:.2f}%")
         c_gauss = math.sqrt(math.pi) / 2.0
         p_dim = model.n_t * model.n_r
         op_cos = bool(phi_cosine or phi_cos_numerator) and not phi_spectral and not phi_frob
         cos_col = "cos(W,H)" if op_cos else "mean cos"
+        h_col = "E||H/eta||_F^2" if phi_frob else "E||H||_F^2"
         if run_airfc:
-            print(f"\n     N_m | |acc gap| | AirFC acc | E||H||_F^2 | expected ||H||_F^2 | {cos_col}")
+            print(f"\n     N_m | |acc gap| | AirFC acc | {h_col} | expected ||H||_F^2 | {cos_col}")
         else:
-            print(f"\n     N_m | |acc gap| | E||H||_F^2 | expected ||H||_F^2 | {cos_col}")
+            print(f"\n     N_m | |acc gap| | {h_col} | expected ||H||_F^2 | {cos_col}")
         for (n_m_value, teacher_acc, sweep_wireless_acc, sweep_airfc_acc,
              h_energy, mean_cos) in sweep_results:
             h_expected = (c_gauss * n_m_value) ** 2 + n_m_value * (p_dim - 1)
@@ -4044,6 +4221,18 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
             plot_n_m_sweep(
                 n_ms, acc, wireless_accs, airfc_accs, path=sweep_plot_path,
             )
+            if phi_frob and not phi_spectral:
+                h_plot_path = (
+                    os.path.join(
+                        plot_dir,
+                        f"{dataset}_wl_nt{n_t}_nr{n_r}_epochs{n_epochs}_nm_h_energy.png",
+                    )
+                    if save_plot_files else None
+                )
+                plot_h_energy_vs_nm(
+                    n_ms, [row[4] for row in sweep_results],
+                    model.n_t, model.n_r, path=h_plot_path, eta=eta,
+                )
 
     if (
         (wireless or run_airfc)
@@ -4071,12 +4260,27 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
                 model.n_t, model.n_r, n_m, device, channel_type, kappa,
                 num_channels=num_channels_test, apply_pathloss=True,
             )
-            wireless_acc = evaluate_wireless(
-                model, x_te, y_te, H_1_all, H_2_all, snr_db, device, phi_iters,
-                phi_cosine=use_cosine, phi_cosine_s=use_cosine_s,
-                phi_cos_numerator=use_numerator,
-                phi_spectral=phi_spectral, phi_frob=phi_frob,
-                phi_weighted=phi_weighted)
+            if phi_frob:
+                wireless_acc, h_energy, _mean_cos = evaluate_wireless(
+                    model, x_te, y_te, H_1_all, H_2_all, snr_db, device, phi_iters,
+                    phi_cosine=use_cosine, phi_cosine_s=use_cosine_s,
+                    phi_cos_numerator=use_numerator,
+                    phi_spectral=phi_spectral, phi_frob=phi_frob,
+                    phi_weighted=phi_weighted, return_h_energy=True, eta=eta,
+                    opt_batch=opt_batch)
+                frob_eta = _frob_eta(n_m, model.n_t, model.n_r, eta)
+                w_frob2 = float(_complex_W_from_linear(model).abs().pow(2).sum().item())
+                print(
+                    f"  eta={frob_eta:.6g} | E||H/eta||_F^2={h_energy:.6e} | "
+                    f"||W||_F^2={w_frob2:.6e}"
+                )
+            else:
+                wireless_acc = evaluate_wireless(
+                    model, x_te, y_te, H_1_all, H_2_all, snr_db, device, phi_iters,
+                    phi_cosine=use_cosine, phi_cosine_s=use_cosine_s,
+                    phi_cos_numerator=use_numerator,
+                    phi_spectral=phi_spectral, phi_frob=phi_frob,
+                    phi_weighted=phi_weighted, eta=eta, opt_batch=opt_batch)
         if run_airfc:
             print(
                 f"\n=== AirFC path | n_t={model.n_t}, n_r={model.n_r}, "
@@ -4644,7 +4848,21 @@ if __name__ == "__main__":
                              "||W - H_eq||_F with eta=1 (no receiver gain; s-free). "
                              "Added as an EXTRA curve alongside legacy in sweeps. "
                              "Assumes W trained so ||W||_F=tau (--n_m must match). "
-                             "Bare --phi_frob means true.")
+                             "Bare --phi_frob means true. Scale the cascade with --eta.")
+    parser.add_argument("--opt_batch", type=int, default=1,
+                        help="With --phi_frob, number of channel realizations that "
+                             "share one phi. Default 1 is one phi per realization. "
+                             "The shared phi minimizes the mean Frobenius error "
+                             "of its group.")
+    parser.add_argument("--phi_hist", type=int, nargs="?", const=1, default=None,
+                        help="With --phi_frob, plot a histogram of angle(phi_k) "
+                             "over the test channel pool (one phi per H1,H2). "
+                             "Bare --phi_hist is element 1. Skips the image eval.")
+    parser.add_argument("--eta", type=float, default=None,
+                        help="With --phi_frob, divide H by this value in the loss "
+                             "and at the decoder (Hs is divided before noise). "
+                             "Default sqrt(N_t N_r N_m). --eta 1 leaves H unscaled. "
+                             "Ignored unless --phi_frob is set.")
     parser.add_argument("--phi_weighted", type=str, nargs="?", const="true",
                         default="false", choices=["true", "false"],
                         help="With --phi_frob, weight the Frobenius error by "
@@ -4681,6 +4899,7 @@ if __name__ == "__main__":
                         help="N_m sweep for wireless and AirFC (same N_m each point). "
                              "--phi_cosine uses operator cosine(vec(W), vec(H)); "
                              "--phi_cosine_s uses per-sample cosine(Ws, Hs). "
+                             "With --phi_frob, also plots E||H||_F^2 and N_t N_r N_m vs N_m. "
                              "With --mse, switches to synthesis-NMSE vs N_m at fixed "
                              "--kappa / --channel_type (skips accuracy). "
                              "Pass no value/auto for 16,32,64,128, or comma-separated ints.")
@@ -4832,6 +5051,10 @@ if __name__ == "__main__":
         f"Epochs: {epochs} | Batch: {batch_size} | LR: {lr} | "
         f"weight_decay: {weight_decay} | SNR: {snr_db:g} dB | "
         f"phi_iters: {phi_iters} | airfc_phi_iters: {airfc_phi_iters}"
+        + ("" if not phi_frob else (
+            " | eta: sqrt(Nt Nr Nm)" if args.eta is None else f" | eta: {args.eta:g}"
+        ))
+        + ("" if not phi_frob else f" | opt_batch: {args.opt_batch}")
     )
 
     plot_dir = _DEFAULT_PLOT_DIR
@@ -4878,7 +5101,8 @@ if __name__ == "__main__":
             phi_cosine=phi_cosine, phi_cosine_s=phi_cosine_s,
             phi_cos_numerator=phi_cos_numerator, ls=ls,
             phi_spectral=phi_spectral,
-            phi_frob=phi_frob, phi_weighted=phi_weighted,
+            phi_frob=phi_frob, phi_weighted=phi_weighted, eta=args.eta,
+            phi_hist=args.phi_hist, opt_batch=args.opt_batch,
         )
         if wireless_acc is not None:
             print(f"wireless acc : {wireless_acc:.2f}%")
