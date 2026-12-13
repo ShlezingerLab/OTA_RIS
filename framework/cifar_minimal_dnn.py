@@ -1286,7 +1286,8 @@ def wireless_forward(model, x, H_1_all, H_2_all, snr_db, device, phi_iters,
                      H_1_b=None, H_2_b=None, return_parts=False, abs_sigma2=None,
                      phi_cosine=False, phi_cosine_s=False, phi_cos_numerator=False,
                      phi_spectral=False, phi_frob=False, phi_weighted=False,
-                     h_frob2=None, cos_sim=None, eta=None, opt_batch=1):
+                     h_frob2=None, cos_sim=None, eta=None, opt_batch=1,
+                     wh_frob2=None):
     """RIS-channel logits: encoder -> H_2 diag(phi) H_1 (replaces `linear`) -> decoder.
 
     Default phi solver is real-AGC MSE (``_optimize_phi_agc_mse``). Pass
@@ -1366,7 +1367,7 @@ def wireless_forward(model, x, H_1_all, H_2_all, snr_db, device, phi_iters,
     if phi_frob:
         y_ris_raw = y_ris_raw / _frob_eta(n_m, model.n_t, model.n_r, eta)
     report_op_cos = bool(phi_cosine or phi_cos_numerator)
-    if h_frob2 is not None or (cos_sim is not None and report_op_cos):
+    if h_frob2 is not None or wh_frob2 is not None or (cos_sim is not None and report_op_cos):
         # ||H_eq||_F^2 and operator cosine use H_eq = H2 diag(phi) H1, before noise/AGC.
         # On the frob path this is the decoder-entry operator H/eta.
         H_eq = torch.bmm(H_2_b, H_1_b * phi.unsqueeze(-1))
@@ -1374,6 +1375,11 @@ def wireless_forward(model, x, H_1_all, H_2_all, snr_db, device, phi_iters,
             H_eq = H_eq / _frob_eta(n_m, model.n_t, model.n_r, eta)
         if h_frob2 is not None:
             h_frob2.append(H_eq.abs().pow(2).sum(dim=(-2, -1)).detach())
+        if wh_frob2 is not None:
+            W_err = _complex_W_from_linear(model)
+            if W_err.dim() == 2:
+                W_err = W_err.unsqueeze(0)
+            wh_frob2.append((W_err - H_eq).abs().pow(2).sum(dim=(-2, -1)).detach())
         if cos_sim is not None and report_op_cos:
             W = _complex_W_from_linear(model)
             if W.dim() == 2:
@@ -1547,8 +1553,9 @@ def evaluate_wireless(model, x, y, H_1_all, H_2_all, snr_db, device, phi_iters,
     ``phi_spectral=True`` minimizes the spectral norm ``||W - H_eq||_2``.
     ``phi_frob=True`` minimizes ``||W - H_eq||_F`` with ``eta == 1`` (uniform) or,
     with ``phi_weighted=True``, the ``Sigma_s``-weighted Frobenius error.
-    When ``return_h_energy``, also returns mean ``||H||_F^2`` and mean cosine
-    (operator cosine if ``phi_cosine`` or ``phi_cos_numerator``, else per-sample cosine).
+    When ``return_h_energy``, also returns mean ``||H||_F^2``, mean cosine
+    (operator cosine if ``phi_cosine`` or ``phi_cos_numerator``, else per-sample cosine),
+    and, on the Frobenius path, mean ``||W - H/eta||_F^2``.
     """
     model.eval()
     y = y.to(device)
@@ -1564,6 +1571,7 @@ def evaluate_wireless(model, x, y, H_1_all, H_2_all, snr_db, device, phi_iters,
     correct, total = 0, 0
     h_chunks = [] if return_h_energy else None
     cos_chunks = [] if return_h_energy else None
+    wh_chunks = [] if return_h_energy and phi_frob else None
     opt_batch = 1 if opt_batch is None else int(opt_batch)
     chunk = int(batch_size)
     if phi_frob and opt_batch > 1:
@@ -1579,7 +1587,7 @@ def evaluate_wireless(model, x, y, H_1_all, H_2_all, snr_db, device, phi_iters,
                 phi_cos_numerator=phi_cos_numerator, phi_spectral=phi_spectral,
                 phi_frob=phi_frob, phi_weighted=phi_weighted,
                 h_frob2=h_chunks, cos_sim=cos_chunks, eta=eta,
-                opt_batch=opt_batch)
+                opt_batch=opt_batch, wh_frob2=wh_chunks)
         else:
             ch = channel_indices[start:start + chunk]
             logits = wireless_forward(
@@ -1589,7 +1597,7 @@ def evaluate_wireless(model, x, y, H_1_all, H_2_all, snr_db, device, phi_iters,
                 phi_spectral=phi_spectral,
                 phi_frob=phi_frob, phi_weighted=phi_weighted,
                 h_frob2=h_chunks, cos_sim=cos_chunks, eta=eta,
-                opt_batch=opt_batch,
+                opt_batch=opt_batch, wh_frob2=wh_chunks,
             )
         correct += (logits.argmax(1) == yb).sum().item()
         total += yb.size(0)
@@ -1597,7 +1605,8 @@ def evaluate_wireless(model, x, y, H_1_all, H_2_all, snr_db, device, phi_iters,
     if return_h_energy:
         h_energy = float(torch.cat(h_chunks).mean().item()) if h_chunks else float("nan")
         mean_cos = float(torch.cat(cos_chunks).mean().item()) if cos_chunks else float("nan")
-        return acc, h_energy, mean_cos
+        wh_err = float(torch.cat(wh_chunks).mean().item()) if wh_chunks else float("nan")
+        return acc, h_energy, mean_cos, wh_err
     return acc
 
 
@@ -3186,10 +3195,12 @@ def evaluate_n_m_sweep(model, x_te, y_te, teacher_acc, n_ms, device, snr_db,
     column. ``phi_cos_numerator=True`` selects the matched filter that maximizes
     ``Re⟨W, H⟩``. ``phi_cosine_s=True`` selects per-sample cosine(Ws, Hs). Spectral
     and frob take priority; numerator takes priority over both cosines.
-    Returns list of (n_m, teacher_acc, wireless_acc, airfc_acc, h_energy, mean_cos),
-    where ``h_energy`` is the test-set mean of ``||H_2 diag(phi) H_1||_F^2``
-    before noise and AGC, and ``mean_cos`` is the mean operator cosine when
-    ``phi_cosine`` or ``phi_cos_numerator`` else the mean per-sample cosine.
+    Returns list of (n_m, teacher_acc, wireless_acc, airfc_acc, h_energy, mean_cos, wh_err).
+    ``h_energy`` is the test-set mean of ``||H_2 diag(phi) H_1||_F^2`` before noise
+    and AGC (``||H/eta||_F^2`` on the Frobenius path). ``mean_cos`` is the mean
+    operator cosine when ``phi_cosine`` or ``phi_cos_numerator``, else the mean
+    per-sample cosine. ``wh_err`` is mean ``||W - H/eta||_F^2`` on the Frobenius
+    path and NaN otherwise.
     """
     airfc_phi_iters = int(phi_iters if airfc_phi_iters is None else airfc_phi_iters)
     use_numerator = bool(phi_cos_numerator) and not phi_spectral and not phi_frob
@@ -3221,7 +3232,7 @@ def evaluate_n_m_sweep(model, x_te, y_te, teacher_acc, n_ms, device, snr_db,
         channel_indices = torch.randint(
             0, H_1_wl.size(0), (x_te.size(0),), device=device,
         )
-        wireless_acc, h_energy, mean_cos = evaluate_wireless(
+        wireless_acc, h_energy, mean_cos, wh_err = evaluate_wireless(
             model, x_te, y_te, H_1_wl, H_2_wl, snr_db, device, phi_iters,
             channel_indices=channel_indices, phi_cosine=use_cosine,
             phi_cosine_s=use_cosine_s, phi_cos_numerator=use_numerator,
@@ -3253,12 +3264,14 @@ def evaluate_n_m_sweep(model, x_te, y_te, teacher_acc, n_ms, device, snr_db,
             f"expected ||H||_F^2={h_expected:.6e}",
             f"mean cos={mean_cos:.4f}",
         ]
+        if phi_frob:
+            parts.append(f"E||W-H/eta||_F^2={wh_err:.6e}")
         if do_airfc:
             parts.append(f"AirFC={airfc_acc:.2f}%")
         print("  " + " | ".join(parts))
         results.append(
             (float(n_m), float(teacher_acc), float(wireless_acc), float(airfc_acc),
-             float(h_energy), float(mean_cos))
+             float(h_energy), float(mean_cos), float(wh_err))
         )
     return results
 
@@ -3341,39 +3354,126 @@ def phi_element_angles(model, H_1, H_2, phi_iters, eta, element=1, batch_size=25
     return torch.cat(chunks)
 
 
-def plot_h_energy_vs_nm(n_ms, h_energies, n_t, n_r, path=None, eta=None):
-    """E||H||_F^2 after Frobenius phi versus N_m.
+def plot_h_energy_vs_nm(n_ms, wh_errors, n_t, n_r, path=None):
+    """E||W - H/eta||_F^2 after Frobenius phi versus N_m.
 
-    The dashed curve is the random-phase energy of the scaled cascade,
-    ``N_t N_r N_m / eta^2``. ``eta is None`` means ``sqrt(N_t N_r N_m)``, so
-    that reference is 1.
+    The dashed curve is the overlap budget ``(pi/4) N_m / (N_t N_r)``.
     """
     plt = _matplotlib_pyplot()
     x_values = np.asarray(n_ms, dtype=np.float64)
-    y_values = np.asarray(h_energies, dtype=np.float64)
+    y_values = np.asarray(wh_errors, dtype=np.float64)
     order = np.argsort(x_values)
     x_values = x_values[order]
     y_values = y_values[order]
-    if eta is None:
-        random_phase = np.ones_like(x_values)
-        ref_label = r"random phase, $1$"
-    else:
-        random_phase = x_values * float(n_t) * float(n_r) / (float(eta) ** 2)
-        ref_label = r"$N_t N_r N_m / \eta^{2}$"
+    budget = (math.pi / 4.0) * x_values / (float(n_t) * float(n_r))
 
     fig, ax = plt.subplots(figsize=(7, 4))
-    ax.plot(x_values, y_values, marker="o", color="C0", label=r"$\mathbb{E}\|H/\eta\|_F^2$")
-    ax.plot(x_values, random_phase, linestyle="--", color="black", label=ref_label)
+    ax.plot(x_values, y_values, marker="o", color="C0",
+            label=r"$\mathbb{E}\|W-H/\eta\|_F^2$")
+    ax.plot(x_values, budget, linestyle="--", color="black",
+            label=r"$(\pi/4)\, N_m/(N_t N_r)$")
     ax.set_xlabel(r"$N_m$")
-    ax.set_ylabel(r"$\mathbb{E}\|H/\eta\|_F^2$")
-    ax.set_title(rf"Frobenius $\|H/\eta\|_F^2$ vs $N_m$ ($N_t={int(n_t)}$, $N_r={int(n_r)}$)")
+    ax.set_ylabel(r"$\mathbb{E}\|W-H/\eta\|_F^2$")
+    ax.set_title(rf"Frobenius $\|W-H/\eta\|_F^2$ vs $N_m$ ($N_t={int(n_t)}$, $N_r={int(n_r)}$)")
     ax.grid(True, alpha=0.3)
     ax.legend()
     fig.tight_layout()
     if path is not None:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         fig.savefig(path, dpi=120, bbox_inches="tight")
-        print(f"  saved ||H||_F^2 plot to: {path}")
+        print(f"  saved ||W-H/eta||_F^2 plot to: {path}")
+    _show_or_close_plot(plt, fig, path)
+
+
+def _default_w_frob2_targets(n_ms, n_t, n_r):
+    """``||W||_F^2`` values straddling ``(pi/4) N_m / (N_t N_r)`` on this sweep."""
+    budgets = sorted(
+        (math.pi / 4.0) * float(n_m) / (float(n_t) * float(n_r)) for n_m in n_ms
+    )
+    mid = budgets[len(budgets) // 2]
+    return [mid * factor for factor in (0.25, 0.5, 1.0, 2.0, 4.0)]
+
+
+def _w_frob2_checkpoint(model_dir, n_t, n_r, n_epochs, intermediate, teacher,
+                        dataset, encoder_depth, mid_bn, w_f2):
+    base = model_path_for(
+        model_dir, n_t, n_r, n_epochs, intermediate=intermediate,
+        teacher=teacher, dataset=dataset, encoder_depth=encoder_depth,
+        mid_bn=mid_bn,
+    )
+    root, ext = os.path.splitext(base)
+    tag = f"{float(w_f2):.6g}".replace(".", "p")
+    return f"{root}_wF2_{tag}{ext}"
+
+
+def _budget_lines(ax, n_ms, n_t, n_r, colors):
+    for n_m, color in zip(n_ms, colors):
+        budget = (math.pi / 4.0) * float(n_m) / (float(n_t) * float(n_r))
+        ax.axvline(
+            budget, color=color, linestyle=":", linewidth=1.2,
+            label=rf"$(\pi/4) N_m/(N_t N_r)$, $N_m={int(n_m)}$",
+        )
+
+
+def plot_w_frob2_accuracy(w_f2s, n_ms, teacher_accs, wireless_accs, n_t, n_r, path=None):
+    """Wireless accuracy versus ``||W||_F^2``, one curve per ``N_m``.
+
+    Dotted vertical lines are the overlap budget at that ``N_m``.
+    """
+    plt = _matplotlib_pyplot()
+    w_f2s = np.asarray(w_f2s, dtype=np.float64)
+    order = np.argsort(w_f2s)
+    w_f2s = w_f2s[order]
+    teacher_accs = np.asarray(teacher_accs, dtype=np.float64)[order]
+    wireless_accs = np.asarray(wireless_accs, dtype=np.float64)[order]
+    n_ms = [int(n_m) for n_m in n_ms]
+    colors = [f"C{i}" for i in range(len(n_ms))]
+
+    fig, ax = plt.subplots(figsize=(7.5, 4.2))
+    ax.plot(w_f2s, teacher_accs, marker="^", linestyle="--", color="black",
+            label="teacher")
+    for i, (n_m, color) in enumerate(zip(n_ms, colors)):
+        ax.plot(w_f2s, wireless_accs[:, i], marker="o", color=color,
+                label=rf"wireless, $N_m={n_m}$")
+    _budget_lines(ax, n_ms, n_t, n_r, colors)
+    ax.set_xlabel(r"$\|W\|_F^2$")
+    ax.set_ylabel("Accuracy (%)")
+    ax.set_title(rf"Accuracy vs $\|W\|_F^2$ ($N_t={int(n_t)}$, $N_r={int(n_r)}$)")
+    ax.grid(True, alpha=0.3)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    if path is not None:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fig.savefig(path, dpi=120, bbox_inches="tight")
+        print(f"  saved ||W|| accuracy plot to: {path}")
+    _show_or_close_plot(plt, fig, path)
+
+
+def plot_w_frob2_error(w_f2s, n_ms, wh_errors, n_t, n_r, path=None):
+    """E||W - H/eta||_F^2 versus ``||W||_F^2``, one curve per ``N_m``."""
+    plt = _matplotlib_pyplot()
+    w_f2s = np.asarray(w_f2s, dtype=np.float64)
+    order = np.argsort(w_f2s)
+    w_f2s = w_f2s[order]
+    wh_errors = np.asarray(wh_errors, dtype=np.float64)[order]
+    n_ms = [int(n_m) for n_m in n_ms]
+    colors = [f"C{i}" for i in range(len(n_ms))]
+
+    fig, ax = plt.subplots(figsize=(7.5, 4.2))
+    for i, (n_m, color) in enumerate(zip(n_ms, colors)):
+        ax.plot(w_f2s, wh_errors[:, i], marker="o", color=color,
+                label=rf"$\mathbb{{E}}\|W-H/\eta\|_F^2$, $N_m={n_m}$")
+    _budget_lines(ax, n_ms, n_t, n_r, colors)
+    ax.set_xlabel(r"$\|W\|_F^2$")
+    ax.set_ylabel(r"$\mathbb{E}\|W-H/\eta\|_F^2$")
+    ax.set_title(rf"Synthesis error vs $\|W\|_F^2$ ($N_t={int(n_t)}$, $N_r={int(n_r)}$)")
+    ax.grid(True, alpha=0.3)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    if path is not None:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fig.savefig(path, dpi=120, bbox_inches="tight")
+        print(f"  saved ||W|| error plot to: {path}")
     _show_or_close_plot(plt, fig, path)
 
 
@@ -3537,6 +3637,207 @@ def _train_or_load_sim_model(
     return sim_model, x_tr, y_tr
 
 
+def _frob_wh_on_pool(model, H_1, H_2, phi_iters, eta, opt_batch, sigma_half,
+                     chunk):
+    """Mean ``||W - H/eta||_F^2`` and the solved ``phi`` for one pool. ``s``-free.
+
+    ``phi`` is solved on ``H/eta`` in chunks so a large ``N_m`` pool stays on
+    one GPU. The scale matches ``wireless_forward`` with ``--phi_frob``.
+    """
+    n_m = H_1.size(-2)
+    W = _complex_W_from_linear(model).detach()
+    frob_eta = _frob_eta(n_m, model.n_t, model.n_r, eta)
+    opt_batch = 1 if opt_batch is None else int(opt_batch)
+    step = int(chunk)
+    if opt_batch > 1:
+        step = opt_batch if step < opt_batch else (step // opt_batch) * opt_batch
+    errs = []
+    phis = []
+    for start in range(0, H_1.size(0), step):
+        H1b = H_1[start:start + step]
+        H2b = H_2[start:start + step] / frob_eta
+        phi, _ = _optimize_phi_frob(
+            W, H1b, H2b, n_m, sigma_half=sigma_half,
+            iters=int(phi_iters), opt_batch=opt_batch,
+        )
+        phi = phi.detach()
+        H_eq = torch.bmm(H2b, H1b * phi.unsqueeze(-1))
+        Wb = W.unsqueeze(0) if W.dim() == 2 else W
+        errs.append((Wb - H_eq).abs().pow(2).sum(dim=(-2, -1)).detach())
+        phis.append(phi)
+    return float(torch.cat(errs).mean().item()), torch.cat(phis, dim=0)
+
+
+@torch.no_grad()
+def _frob_pool_accuracy(model, x, y, H_1, H_2, phi, snr_db, eta, batch_size):
+    """Wireless accuracy using one precomputed ``phi`` per pool channel.
+
+    Same decoder path as ``wireless_forward`` with ``--phi_frob``: ``H/eta``,
+    relative AWGN, no AGC. Each test image draws one channel from the pool.
+    """
+    model.eval()
+    device = H_1.device
+    x = x.to(device)
+    y = y.to(device)
+    frob_eta = _frob_eta(H_1.size(-2), model.n_t, model.n_r, eta)
+    idx = torch.randint(0, H_1.size(0), (x.size(0),), device=device)
+    correct, total = 0, 0
+    step = int(batch_size)
+    for start in range(0, x.size(0), step):
+        xb = x[start:start + step]
+        yb = y[start:start + step]
+        ch = idx[start:start + step]
+        s = model.encode(xb)
+        h1_s = torch.bmm(H_1[ch], s.unsqueeze(-1)).squeeze(-1)
+        y_ris = torch.bmm(H_2[ch], (h1_s * phi[ch]).unsqueeze(-1)).squeeze(-1)
+        y_ris = y_ris / frob_eta
+        y_ris = y_ris + noise(y_ris, snr_db)
+        if getattr(model, "mid", None) is not None \
+                and getattr(model.mid, "bn", None) is not None:
+            yf = torch.view_as_real(y_ris).reshape(y_ris.size(0), -1)
+            yf = model.mid.bn(yf)
+            y_ris = torch.view_as_complex(yf.reshape(y_ris.size(0), model.n_r, 2).contiguous())
+        logits = model.decode(y_ris)
+        correct += (logits.argmax(1) == yb).sum().item()
+        total += yb.size(0)
+    return 100.0 * correct / max(total, 1)
+
+
+def _run_w_frob2_sweep(
+        model, x_tr, y_tr, x_te, y_te, targets,
+        teacher_cls, n_t, n_r, n_m, n_epochs, batch_size, lr, weight_decay,
+        seed, device, save_plot_files, plot_dir, model_dir, dataset, data_dir,
+        intermediate, teacher, encoder_depth, mid_bn, snr_db, channel_type,
+        kappa, phi_iters, num_channels_test, eta, opt_batch, phi_weighted,
+        make_plots, n_ms):
+    """Train or load one teacher per ``||W||_F^2`` and plot accuracy and error.
+
+    The already-loaded teacher is included. Each other target is a hard
+    projection ``||W||_F = sqrt(target)``, written to disk as soon as training
+    finishes (also when the base teacher was ``--load``). Both plots use one
+    shared channel pool per ``N_m``: wireless accuracy, and
+    ``E||W - H/eta||_F^2``.
+    """
+    n_ms = [int(v) for v in n_ms]
+    w_loaded = float(_complex_W_from_linear(model).abs().pow(2).sum().item())
+    print(
+        "\n=== ||W||_F^2 sweep | hard norm | targets "
+        + ", ".join(f"{v:.4g}" for v in targets)
+        + f" | loaded ||W||_F^2={w_loaded:.4g} ==="
+    )
+    prepared = [(model, w_loaded)]
+    for w_f2 in targets:
+        path = _w_frob2_checkpoint(
+            model_dir, n_t, n_r, n_epochs, intermediate, teacher, dataset,
+            encoder_depth, mid_bn, w_f2,
+        )
+        if os.path.isfile(path):
+            print(f"\n=== Loading ||W||_F^2={w_f2:.4g} | {path} ===")
+            norm_model = load_model(path, device)
+        else:
+            if x_tr is None:
+                x_tr, y_tr = load_dataset(dataset, train=True, data_dir=data_dir)
+            torch.manual_seed(seed)
+            model_kwargs = dict(
+                n_t=n_t, n_r=n_r, n_m=n_m, num_classes=10, snr_db=snr_db,
+                intermediate=intermediate, mid_bn=mid_bn,
+            )
+            if teacher == "cnn":
+                model_kwargs["encoder_depth"] = encoder_depth
+            norm_model = teacher_cls(**model_kwargs)
+            tau = math.sqrt(float(w_f2))
+            print(
+                f"\n=== Training ||W||_F^2={w_f2:.4g} | ||W||_F={tau:.4g} | "
+                f"hard projection | epochs={n_epochs} ==="
+            )
+            train(
+                norm_model, x_tr, y_tr, device, epochs=n_epochs, lr=lr,
+                batch_size=batch_size, weight_decay=weight_decay,
+                augment=(dataset == "cifar"), wnorm_tau=tau, wnorm_mode="hard",
+            )
+            if model_dir is None:
+                raise ValueError("model_dir is required to save a ||W|| teacher")
+            save_model(norm_model, path, n_epochs, dataset=dataset)
+            norm_model = load_model(path, device)
+        norm_model.snr_db = float(snr_db)
+        got = float(_complex_W_from_linear(norm_model).abs().pow(2).sum().item())
+        prepared.append((norm_model, got))
+
+    sigma_half = None
+    if phi_weighted:
+        s_batch = prepared[0][0].encode(x_te[:batch_size].to(device))
+        sigma_half = _sigma_half_from_batch(s_batch).detach()
+    teacher_accs = []
+    for norm_model, w_f2 in prepared:
+        teacher_acc = evaluate(norm_model, x_te, y_te, device)
+        teacher_accs.append(teacher_acc)
+        print(f"  teacher ||W||_F^2={w_f2:.4g} | acc={teacher_acc:.2f}%")
+    print(
+        f"\n=== wireless accuracy and ||W-H/eta||_F^2 | "
+        f"channels={num_channels_test} | phi_iters={phi_iters} | "
+        f"SNR={snr_db:g} dB | shared pool per N_m ==="
+    )
+    wh_by_model = [[] for _ in prepared]
+    acc_by_model = [[] for _ in prepared]
+    for n_m_value in n_ms:
+        H_1, H_2 = make_ris_channel_pools(
+            n_t, n_r, n_m_value, device, channel_type, kappa,
+            num_channels=num_channels_test, apply_pathloss=True,
+            seed=10_000 + int(n_m_value),
+        )
+        for i, (norm_model, w_f2) in enumerate(prepared):
+            err, phi = _frob_wh_on_pool(
+                norm_model, H_1, H_2, phi_iters, eta, opt_batch, sigma_half,
+                chunk=batch_size,
+            )
+            wireless_acc = _frob_pool_accuracy(
+                norm_model, x_te, y_te, H_1, H_2, phi, snr_db, eta, batch_size,
+            )
+            wh_by_model[i].append(err)
+            acc_by_model[i].append(wireless_acc)
+            print(
+                f"  N_m={n_m_value:g} | ||W||_F^2={w_f2:.4g} | "
+                f"wireless={wireless_acc:.2f}% | "
+                f"E||W-H/eta||_F^2={err:.6e}",
+                flush=True,
+            )
+        del H_1, H_2
+
+    records = [
+        {"w_f2": w_f2, "teacher": teacher_acc, "wireless": wireless, "wh": wh}
+        for (_, w_f2), teacher_acc, wireless, wh in zip(
+            prepared, teacher_accs, acc_by_model, wh_by_model,
+        )
+    ]
+    records.sort(key=lambda rec: rec["w_f2"])
+    header = f"{'||W||_F^2':>12} | {'teacher':>8}"
+    for n_m_value in n_ms:
+        header += f" | Nm={n_m_value:g} wl / err"
+    print("\n" + header)
+    for rec in records:
+        line = f"{rec['w_f2']:12.4g} | {rec['teacher']:7.2f}%"
+        for wireless_acc, wh_err, n_m_value in zip(rec["wireless"], rec["wh"], n_ms):
+            budget = (math.pi / 4.0) * float(n_m_value) / (float(n_t) * float(n_r))
+            mark = "<" if rec["w_f2"] < budget else ">"
+            line += f" | {wireless_acc:6.2f}% {wh_err:8.3g} {mark}"
+        print(line)
+    if not make_plots:
+        return
+    w_f2s = [rec["w_f2"] for rec in records]
+    teacher_line = [rec["teacher"] for rec in records]
+    wireless = np.array([rec["wireless"] for rec in records], dtype=np.float64)
+    wh = np.array([rec["wh"] for rec in records], dtype=np.float64)
+    acc_path = err_path = None
+    if save_plot_files and plot_dir is not None:
+        stem = f"{dataset}_wl_nt{n_t}_nr{n_r}_epochs{n_epochs}"
+        acc_path = os.path.join(plot_dir, f"{stem}_w_frob2_acc.png")
+        err_path = os.path.join(plot_dir, f"{stem}_w_frob2_err.png")
+    plot_w_frob2_accuracy(
+        w_f2s, n_ms, teacher_line, wireless, n_t, n_r, path=acc_path,
+    )
+    plot_w_frob2_error(w_f2s, n_ms, wh, n_t, n_r, path=err_path)
+
+
 def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
              n_epochs=DEFAULT_EPOCHS_DEMO, batch_size=DEFAULT_BATCH_SIZE,
              lr=DEFAULT_LR, weight_decay=DEFAULT_WEIGHT_DECAY, seed=DEFAULT_SEED,
@@ -3565,7 +3866,7 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
              phi_cosine=False, phi_cosine_s=False, phi_cos_numerator=False,
              ls=False, phi_spectral=False,
              phi_frob=False, phi_weighted=False, eta=None, phi_hist=None,
-             opt_batch=1):
+             opt_batch=1, w_frob2_sweep=None):
     """Train (or load) the teacher net and return (test_acc, wireless_acc, simnet_acc).
 
     When `load_only=True`, skip training and load a saved checkpoint from
@@ -4177,6 +4478,17 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
                         prop1_bound=np.asarray([r[6] for r in mse_nm_results]),
                     )
                     print(f"  saved MSE N_m-sweep arrays to: {npz_path}")
+    elif n_m_sweep is not None and w_frob2_sweep:
+        if not phi_frob:
+            raise ValueError("--w_frob2_sweep requires --phi_frob")
+        _run_w_frob2_sweep(
+            model, x_tr, y_tr, x_te, y_te, w_frob2_sweep,
+            teacher_cls, n_t, n_r, n_m, n_epochs, batch_size, lr, weight_decay,
+            seed, device, save_plot_files, plot_dir, model_dir, dataset,
+            data_dir, intermediate, teacher, encoder_depth, mid_bn, snr_db,
+            channel_type, kappa, phi_iters, num_channels_test, eta, opt_batch,
+            phi_weighted, make_plots, n_m_sweep,
+        )
     elif n_m_sweep is not None:
         print("\n=== N_m sweep (teacher vs wireless RIS) ===")
         sweep_results = evaluate_n_m_sweep(
@@ -4195,17 +4507,20 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
         op_cos = bool(phi_cosine or phi_cos_numerator) and not phi_spectral and not phi_frob
         cos_col = "cos(W,H)" if op_cos else "mean cos"
         h_col = "E||H/eta||_F^2" if phi_frob else "E||H||_F^2"
+        wh_col = " | E||W-H/eta||_F^2" if phi_frob else ""
         if run_airfc:
-            print(f"\n     N_m | |acc gap| | AirFC acc | {h_col} | expected ||H||_F^2 | {cos_col}")
+            print(f"\n     N_m | |acc gap| | AirFC acc | {h_col} | expected ||H||_F^2 | {cos_col}{wh_col}")
         else:
-            print(f"\n     N_m | |acc gap| | {h_col} | expected ||H||_F^2 | {cos_col}")
+            print(f"\n     N_m | |acc gap| | {h_col} | expected ||H||_F^2 | {cos_col}{wh_col}")
         for (n_m_value, teacher_acc, sweep_wireless_acc, sweep_airfc_acc,
-             h_energy, mean_cos) in sweep_results:
+             h_energy, mean_cos, wh_err) in sweep_results:
             h_expected = (c_gauss * n_m_value) ** 2 + n_m_value * (p_dim - 1)
             line = f"{n_m_value:8g} | {abs(teacher_acc - sweep_wireless_acc):7.2f}% | "
             if run_airfc:
                 line += f"{sweep_airfc_acc:9.2f}% | "
             line += f"{h_energy:12.4e} | {h_expected:18.4e} | {mean_cos:8.4f}"
+            if phi_frob:
+                line += f" | {wh_err:12.4e}"
             print(line)
         if make_plots:
             n_ms = [row[0] for row in sweep_results]
@@ -4221,17 +4536,17 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
             plot_n_m_sweep(
                 n_ms, acc, wireless_accs, airfc_accs, path=sweep_plot_path,
             )
-            if phi_frob and not phi_spectral:
+            if phi_frob and not phi_spectral and not w_frob2_sweep:
                 h_plot_path = (
                     os.path.join(
                         plot_dir,
-                        f"{dataset}_wl_nt{n_t}_nr{n_r}_epochs{n_epochs}_nm_h_energy.png",
+                        f"{dataset}_wl_nt{n_t}_nr{n_r}_epochs{n_epochs}_nm_wh_error.png",
                     )
                     if save_plot_files else None
                 )
                 plot_h_energy_vs_nm(
-                    n_ms, [row[4] for row in sweep_results],
-                    model.n_t, model.n_r, path=h_plot_path, eta=eta,
+                    n_ms, [row[6] for row in sweep_results],
+                    model.n_t, model.n_r, path=h_plot_path,
                 )
 
     if (
@@ -4261,7 +4576,7 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
                 num_channels=num_channels_test, apply_pathloss=True,
             )
             if phi_frob:
-                wireless_acc, h_energy, _mean_cos = evaluate_wireless(
+                wireless_acc, h_energy, _mean_cos, _wh_err = evaluate_wireless(
                     model, x_te, y_te, H_1_all, H_2_all, snr_db, device, phi_iters,
                     phi_cosine=use_cosine, phi_cosine_s=use_cosine_s,
                     phi_cos_numerator=use_numerator,
@@ -4895,6 +5210,16 @@ if __name__ == "__main__":
     parser.add_argument("--snr_sweep", type=str, nargs="?", const="auto", default=None,
                         help="SNR sweep in dB at fixed --kappa. Pass no value/auto for "
                              "0..60 step 5, or comma-separated values.")
+    parser.add_argument(
+        "--w_frob2_sweep", type=str, nargs="?", const="auto", default=None,
+        help="With --phi_frob and --n_m_sweep, train or load one hard-norm "
+             "teacher per ||W||_F^2. Each new teacher is saved immediately, "
+             "including under --load. Plots wireless accuracy and "
+             "E||W-H/eta||_F^2 against that norm (one shared channel pool "
+             "per N_m). Bare "
+             "--w_frob2_sweep picks five targets around "
+             "(pi/4) N_m/(N_t N_r). Or pass 1,4,13.7,30.",
+    )
     parser.add_argument("--n_m_sweep", type=str, nargs="?", const="auto", default=None,
                         help="N_m sweep for wireless and AirFC (same N_m each point). "
                              "--phi_cosine uses operator cosine(vec(W), vec(H)); "
@@ -5045,6 +5370,19 @@ if __name__ == "__main__":
         print(f"SNR sweep (dB): {', '.join(f'{s:g}' for s in snr_sweep)}")
     if n_m_sweep is not None:
         print(f"N_m sweep: {', '.join(f'{m:g}' for m in n_m_sweep)}")
+    if args.w_frob2_sweep is None:
+        w_frob2_sweep = None
+    elif n_m_sweep is None:
+        raise ValueError("--w_frob2_sweep requires --n_m_sweep")
+    elif args.w_frob2_sweep == "auto":
+        w_frob2_sweep = _default_w_frob2_targets(n_m_sweep, n_t, n_r)
+    else:
+        w_frob2_sweep = [float(part) for part in args.w_frob2_sweep.split(",") if part.strip()]
+    if w_frob2_sweep:
+        print(
+            "||W||_F^2 sweep: "
+            + ", ".join(f"{v:.4g}" for v in w_frob2_sweep)
+        )
     print(
         f"N_t: {n_t} | N_r: {n_r} | N_m(wl/SimNet): {n_m} | N_m(AirFC): {airfc_n_m} | "
         f"P_max: N_t={n_t} | "
@@ -5103,6 +5441,7 @@ if __name__ == "__main__":
             phi_spectral=phi_spectral,
             phi_frob=phi_frob, phi_weighted=phi_weighted, eta=args.eta,
             phi_hist=args.phi_hist, opt_batch=args.opt_batch,
+            w_frob2_sweep=w_frob2_sweep,
         )
         if wireless_acc is not None:
             print(f"wireless acc : {wireless_acc:.2f}%")
