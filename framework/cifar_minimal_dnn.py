@@ -75,11 +75,23 @@ in the LoS basin -- use the LM feasibility solver. Kappa MSE is geometric_ricean
 only; N_m MSE honors ``--channel_type`` / ``--kappa``.
 ``--mse`` without ``--kappa_sweep`` or ``--n_m_sweep`` is a no-op with a clear message.
 
+``--h_norm`` measures the physical cascade ``H(phi) = H2 diag(phi) H1``
+for ``--phi_cos_numerator`` and ``--phi_frob`` on the same channel pool.
+Frobenius phi uses ``eta = sqrt(N_m N_t N_r)`` at the solver and the decoder,
+and prints a flag when ``||W||_F > 0.886 N_m / eta``. ``--phi_cos_numerator`` fits phases
+on ``H``. The decoder receives ``(H / (0.886 N_m)) ||W||`` (no AGC). The
+recorded norm is the raw cascade. The figure has two
+panels: mean ``||H(phi)||_F`` versus ``N_m`` (plus the ``0.886 N_m`` line),
+and wireless test accuracy for those same two phi choices. With
+``--n_m_sweep`` this replaces the accuracy sweep. Without a sweep it reports
+both quantities at ``--n_m``.
+
 CIFAR-10 is read from the raw pickle batches under
 `OTA_RIS/data/cifar-10-batches-py`; MNIST from IDX files under
 `OTA_RIS/data/MNIST/raw` (no torchvision dependency).
 """
 
+import hashlib
 import os
 import sys
 import math
@@ -1268,10 +1280,15 @@ def make_ris_channel_pools(n_t, n_r, n_m, device, channel_type, kappa,
     return H_1_all.to(device), H_2_all.to(device)
 
 
+def _aligned_eta(n_m):
+    """``(sqrt(pi)/2) N_m ≈ 0.886 N_m``, the aligned Rayleigh gain."""
+    return (math.sqrt(math.pi) / 2.0) * float(n_m)
+
+
 def _frob_eta(n_m, n_t, n_r, eta):
     """Positive divisor of the Frobenius cascade.
 
-    ``eta is None`` selects ``sqrt(N_t N_r N_m)``. A passed value is used as-is;
+    ``eta is None`` selects ``sqrt(N_m N_t N_r)``. A passed value is used as-is;
     ``1`` leaves ``H`` unscaled.
     """
     if eta is None:
@@ -1280,6 +1297,22 @@ def _frob_eta(n_m, n_t, n_r, eta):
     if eta <= 0.0:
         raise ValueError("--eta must be positive")
     return eta
+
+
+_frob_ceiling_warned = set()
+
+
+def _flag_frob_above_ceiling(W, n_m, eta_div):
+    """Warn once per ``N_m`` when ``||W||`` exceeds the aligned ``H/eta``."""
+    cap = _aligned_eta(n_m) / float(eta_div)
+    w_norm = float(torch.linalg.vector_norm(torch.view_as_real(W).reshape(-1)))
+    key = int(n_m)
+    if w_norm > cap and key not in _frob_ceiling_warned:
+        _frob_ceiling_warned.add(key)
+        print(
+            f"  FLAG phi_frob: ||W||_F={w_norm:.4g} > 0.886*N_m/eta={cap:.4g} "
+            f"(N_m={key}, eta={float(eta_div):g}). H/eta cannot reach W."
+        )
 
 
 def wireless_forward(model, x, H_1_all, H_2_all, snr_db, device, phi_iters,
@@ -1344,10 +1377,10 @@ def wireless_forward(model, x, H_1_all, H_2_all, snr_db, device, phi_iters,
     elif phi_frob:
         W = _complex_W_from_linear(model)
         sigma_half = _sigma_half_from_batch(s) if phi_weighted else None
-        # Divide the cascade by eta before the loss. Default eta is
-        # sqrt(N_m N_r N_t); --eta 1 leaves H unscaled. The ones returned by
-        # _optimize_phi_frob are the unused least-squares gain.
+        # Default eta is sqrt(N_m N_t N_r). --eta 1 leaves H unscaled.
+        # The ones returned by _optimize_phi_frob are unused.
         frob_eta = _frob_eta(n_m, model.n_t, model.n_r, eta)
+        _flag_frob_above_ceiling(W, n_m, frob_eta)
         H_2_opt = H_2_opt / frob_eta
         phi, _ = _optimize_phi_frob(
             W, H_1_opt, H_2_opt, n_m, sigma_half=sigma_half, iters=phi_iters,
@@ -1355,6 +1388,8 @@ def wireless_forward(model, x, H_1_all, H_2_all, snr_db, device, phi_iters,
     elif phi_cos_numerator:
         W = _complex_W_from_linear(model)
         phi = _phi_cos_numerator(W, H_1_opt, H_2_opt)
+        # Aligned H/eta matches W/||W||. Restore ||W|| at the decoder.
+        cos_w_norm = torch.linalg.vector_norm(torch.view_as_real(W).reshape(-1))
     elif phi_cosine:
         W = _complex_W_from_linear(model)
         phi = _optimize_phi_cosine_op(W, H_1_opt, H_2_opt, n_m, iters=phi_iters)
@@ -1362,10 +1397,17 @@ def wireless_forward(model, x, H_1_all, H_2_all, snr_db, device, phi_iters,
         phi = _optimize_phi_gd(s, y_learned, H_1_b, H_2_opt, n_m, iters=phi_iters)
     else:
         phi = _optimize_phi_agc_mse(s, y_learned, H_1_opt, H_2_opt, n_m, iters=phi_iters)
+    cos_decoder = phi_cos_numerator and not phi_spectral and not phi_frob
     H_1_s = torch.bmm(H_1_b, s.unsqueeze(-1)).squeeze(-1)              # (B, Nm)  TRUE channel
     y_ris_raw = torch.bmm(H_2_b, (H_1_s * phi).unsqueeze(-1)).squeeze(-1)  # (B, Nr) = A phi, TRUE channel
+    # Frob decoder sees H/eta, eta = sqrt(N_m N_t N_r) unless --eta is set.
+    # Cosine-numerator divides by 0.886 N_m and multiplies by ||W||.
     if phi_frob:
         y_ris_raw = y_ris_raw / _frob_eta(n_m, model.n_t, model.n_r, eta)
+    if cos_decoder:
+        cos_eta = _aligned_eta(n_m) if eta is None else _frob_eta(
+            n_m, model.n_t, model.n_r, eta)
+        y_ris_raw = y_ris_raw / cos_eta * cos_w_norm
     report_op_cos = bool(phi_cosine or phi_cos_numerator)
     if h_frob2 is not None or wh_frob2 is not None or (cos_sim is not None and report_op_cos):
         # ||H_eq||_F^2 and operator cosine use H_eq = H2 diag(phi) H1, before noise/AGC.
@@ -1404,7 +1446,7 @@ def wireless_forward(model, x, H_1_all, H_2_all, snr_db, device, phi_iters,
     # |eta| ~= 1 and the phase gauge is already folded into phi above. The spectral
     # path uses the raw operator output (AGC intentionally disabled); every other
     # path uses real positive AGC (magnitude only).
-    if not (phi_spectral or phi_frob):
+    if not (phi_spectral or phi_frob or phi_cos_numerator):
         y_ris = _norm_match_to_target(y_ris, y_learned)
 
     # The scale-matching paths (spectral/frob) target the pre-BN complex W, so if
@@ -1412,7 +1454,7 @@ def wireless_forward(model, x, H_1_all, H_2_all, snr_db, device, phi_iters,
     # airfc_forward). Operator cosine also targets W but is scale-invariant, so it
     # uses AGC onto intermediate(s) and must NOT re-apply BN. Signal paths
     # (default / cosine_s) match intermediate(s) with BN already in the target.
-    if (phi_spectral or phi_frob) and getattr(model, "mid", None) is not None \
+    if (phi_spectral or phi_frob or phi_cos_numerator) and getattr(model, "mid", None) is not None \
             and getattr(model.mid, "bn", None) is not None:
         yf = torch.view_as_real(y_ris).reshape(B, -1)
         yf = model.mid.bn(yf)
@@ -3276,6 +3318,361 @@ def evaluate_n_m_sweep(model, x_te, y_te, teacher_acc, n_ms, device, snr_db,
     return results
 
 
+def _h_norm_phi_is_s_free(phi_spectral, phi_frob, phi_cosine, phi_cos_numerator):
+    """True when phi depends only on (W, H), not on a transmit vector s."""
+    return bool(phi_spectral or phi_frob or phi_cos_numerator or phi_cosine)
+
+
+def _optimize_phi_on_channels(model, H_1, H_2, phi_iters, s, y, *,
+                              phi_spectral, phi_frob, phi_weighted,
+                              phi_cosine, phi_cosine_s, phi_cos_numerator,
+                              eta, opt_batch, sigma_half):
+    """Unit-modulus phi for one batch of channels, same priority as wireless.
+
+    The Frobenius solver sees ``H_2 / eta``. The returned phi is applied to the
+    unscaled channels by the caller, so ``||H(phi)||_F`` is the physical cascade.
+    """
+    n_m = H_1.size(-2)
+    if phi_spectral:
+        W = _complex_W_from_linear(model)
+        return _optimize_phi_spectral(W, H_1, H_2, n_m, iters=phi_iters)
+    if phi_frob:
+        W = _complex_W_from_linear(model)
+        H_2_opt = H_2 / _frob_eta(n_m, model.n_t, model.n_r, eta)
+        phi, _ = _optimize_phi_frob(
+            W, H_1, H_2_opt, n_m,
+            sigma_half=(sigma_half if phi_weighted else None),
+            iters=phi_iters, opt_batch=opt_batch,
+        )
+        return phi
+    if phi_cos_numerator:
+        W = _complex_W_from_linear(model)
+        return _phi_cos_numerator(W, H_1, H_2)
+    if phi_cosine:
+        W = _complex_W_from_linear(model)
+        return _optimize_phi_cosine_op(W, H_1, H_2, n_m, iters=phi_iters)
+    if phi_cosine_s:
+        return _optimize_phi_gd(s, y, H_1, H_2, n_m, iters=phi_iters)
+    return _optimize_phi_agc_mse(s, y, H_1, H_2, n_m, iters=phi_iters)
+
+
+def _heq_frobenius_norm(H_1, H_2, phi):
+    """Per-row ``||H2 diag(phi) H1||_F``. ``phi`` is ``(B, Nm)``."""
+    H_eq = torch.bmm(H_2, H_1 * phi.unsqueeze(-1))
+    return H_eq.abs().pow(2).sum(dim=(-2, -1)).sqrt()
+
+
+@torch.no_grad()
+def _mean_h_norm(model, H_1, H_2, x, device, phi_iters, batch_size, *,
+                 phi_spectral, phi_frob, phi_weighted, phi_cosine,
+                 phi_cosine_s, phi_cos_numerator, eta, opt_batch, sigma_half):
+    """Mean and std of ``||H(phi)||_F`` over the rows of ``H_1`` / ``H_2``."""
+    model.eval()
+    opt_batch = 1 if opt_batch is None else int(opt_batch)
+    chunk = int(batch_size)
+    if phi_frob and opt_batch > 1:
+        chunk = opt_batch if chunk < opt_batch else (chunk // opt_batch) * opt_batch
+    chunk = max(chunk, 1)
+    s_free = _h_norm_phi_is_s_free(
+        phi_spectral, phi_frob, phi_cosine, phi_cos_numerator,
+    )
+    parts = []
+    n_ch = H_1.size(0)
+    img_idx = None if s_free else (torch.arange(n_ch) % x.size(0))
+    for start in range(0, n_ch, chunk):
+        H_1_b = H_1[start:start + chunk]
+        H_2_b = H_2[start:start + chunk]
+        s = y = None
+        if not s_free:
+            xb = x[img_idx[start:start + chunk]].to(device)
+            s = model.encode(xb)
+            y = model.intermediate(s)
+        phi = _optimize_phi_on_channels(
+            model, H_1_b, H_2_b, phi_iters, s, y,
+            phi_spectral=phi_spectral, phi_frob=phi_frob,
+            phi_weighted=phi_weighted, phi_cosine=phi_cosine,
+            phi_cosine_s=phi_cosine_s, phi_cos_numerator=phi_cos_numerator,
+            eta=eta, opt_batch=opt_batch, sigma_half=sigma_half,
+        )
+        parts.append(_heq_frobenius_norm(H_1_b, H_2_b, phi).detach())
+    norms = torch.cat(parts)
+    mean = float(norms.mean().item())
+    std = float(norms.std(unbiased=False).item()) if norms.numel() else float("nan")
+    return mean, std
+
+
+def _mean_h_norm_curves(model, H_1, H_2, x, device, phi_iters, batch_size):
+    """Cosine-numerator and Frobenius means on one channel pool.
+
+    Returns ``(mean_num, std_num, mean_frob, std_frob)``. Both use the same
+    ``H_1`` / ``H_2``. Frobenius phi is fit with ``eta = sqrt(N_m N_t N_r)``
+    unless ``--eta`` is set. The returned norm is raw ``||H2 diag(phi) H1||_F``.
+    """
+    off = dict(
+        phi_spectral=False, phi_weighted=False, phi_cosine=False,
+        phi_cosine_s=False, eta=None, opt_batch=1, sigma_half=None,
+    )
+    mean_num, std_num = _mean_h_norm(
+        model, H_1, H_2, x, device, phi_iters, batch_size,
+        phi_frob=False, phi_cos_numerator=True, **off,
+    )
+    mean_frob, std_frob = _mean_h_norm(
+        model, H_1, H_2, x, device, phi_iters, batch_size,
+        phi_frob=True, phi_cos_numerator=False, **off,
+    )
+    return mean_num, std_num, mean_frob, std_frob
+
+
+def evaluate_h_norm_n_m_sweep(model, n_ms, x_te, y_te, device, snr_db,
+                              channel_type, kappa, phi_iters, num_channels,
+                              batch_size, seed):
+    """Unnormalized ``||H(phi)||_F`` and wireless accuracy versus ``N_m``.
+
+    Each ``N_m`` draws one pool. Norms use every channel once. Accuracy uses
+    the same pool, with one shared channel index per test image, for
+    cosine-numerator phi and Frobenius phi. Returns rows
+    ``(n_m, mean_num, std_num, mean_frob, std_frob, acc_num, acc_frob)``.
+    """
+    model.eval()
+    results = []
+    for n_m in n_ms:
+        n_m = int(n_m)
+        print(
+            f"\n=== H(phi) norm | N_m={n_m} | channels={num_channels} | "
+            f"phi=cos-numerator, frob | "
+            f"channel={channel_settings_label(channel_type, kappa)} ==="
+        )
+        H_1, H_2 = make_ris_channel_pools(
+            model.n_t, model.n_r, n_m, device,
+            channel_type=channel_type, kappa=kappa,
+            num_channels=num_channels, apply_pathloss=True, seed=seed,
+        )
+        mean_num, std_num, mean_frob, std_frob = _mean_h_norm_curves(
+            model, H_1, H_2, x_te, device, phi_iters, batch_size,
+        )
+        channel_indices = torch.randint(
+            0, H_1.size(0), (x_te.size(0),), device=device,
+        )
+        acc_num = evaluate_wireless(
+            model, x_te, y_te, H_1, H_2, snr_db, device, phi_iters,
+            batch_size=batch_size, channel_indices=channel_indices,
+            phi_cos_numerator=True,
+        )
+        acc_frob = evaluate_wireless(
+            model, x_te, y_te, H_1, H_2, snr_db, device, phi_iters,
+            batch_size=batch_size, channel_indices=channel_indices,
+            phi_frob=True,
+        )
+        print(
+            f"  Projection mean ||H(phi)||_F={mean_num:.6e} | std={std_num:.6e}"
+            f" | acc={acc_num:.2f}%"
+        )
+        print(
+            f"  Frobenius  mean ||H(phi)||_F={mean_frob:.6e} | std={std_frob:.6e}"
+            f" | acc={acc_frob:.2f}%"
+        )
+        results.append((
+            float(n_m), float(mean_num), float(std_num),
+            float(mean_frob), float(std_frob),
+            float(acc_num), float(acc_frob),
+        ))
+    return results
+
+
+def plot_h_norm_vs_nm(n_ms, mean_numerator, mean_frob, acc_numerator, acc_frob,
+                      teacher_acc, path=None):
+    """Two panels: unnormalized ``||H(phi)||_F`` and wireless accuracy vs ``N_m``.
+
+    The dashed norm curve is ``(sqrt(pi)/2) N_m ≈ 0.886 N_m``. The accuracy
+    panel includes the digital teacher as a horizontal line.
+    """
+    plt = _matplotlib_pyplot()
+    x_values = np.asarray(n_ms, dtype=np.float64)
+    y_num = np.asarray(mean_numerator, dtype=np.float64)
+    y_frob = np.asarray(mean_frob, dtype=np.float64)
+    a_num = np.asarray(acc_numerator, dtype=np.float64)
+    a_frob = np.asarray(acc_frob, dtype=np.float64)
+    order = np.argsort(x_values)
+    x_values = x_values[order]
+    y_num = y_num[order]
+    y_frob = y_frob[order]
+    a_num = a_num[order]
+    a_frob = a_frob[order]
+
+    fig, (ax_h, ax_acc) = plt.subplots(1, 2, figsize=(11, 4), sharex=True)
+    ax_h.plot(x_values, y_num, marker="o", color="C0", label="Projection")
+    ax_h.plot(x_values, y_frob, marker="^", color="C2", label="Frobenius")
+    # sqrt(pi)/2 ≈ 0.886 is E|CN(0,1)|, so 0.886 N_m is the aligned amplitude.
+    aligned = (math.sqrt(math.pi) / 2.0) * x_values
+    ax_h.plot(x_values, aligned, linestyle="--", color="black",
+              label=r"$0.886\, N_m$")
+    ax_h.set_xscale("log")
+    ax_h.set_xlabel(r"$N_m$ (RIS elements)")
+    ax_h.set_ylabel(r"$\mathbb{E}\|H_2\,\mathrm{diag}(\phi)\,H_1\|_F$")
+    ax_h.set_title(r"Mean $\|H(\phi)\|_F$ vs $N_m$")
+    ax_h.grid(True, alpha=0.3, which="both")
+    ax_h.legend()
+
+    ax_acc.axhline(
+        teacher_acc, linestyle="--", color="black",
+        label=f"teacher ({teacher_acc:.1f}%)",
+    )
+    ax_acc.plot(x_values, a_num, marker="o", color="C0", label="Projection")
+    ax_acc.plot(x_values, a_frob, marker="^", color="C2", label="Frobenius")
+    ax_acc.set_xlabel(r"$N_m$ (RIS elements)")
+    ax_acc.set_ylabel("Accuracy (%)")
+    ax_acc.set_title(r"Accuracy vs $N_m$")
+    ax_acc.grid(True, alpha=0.3, which="both")
+    ax_acc.legend()
+    fig.tight_layout()
+    if path is not None:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fig.savefig(path, dpi=120, bbox_inches="tight")
+        print(f"  saved H(phi)-norm plot to: {path}")
+    _show_or_close_plot(plt, fig, path)
+
+
+def _h_norm_w_hash(model):
+    """Short hash of the complex mid ``W``, so two teachers do not share a cache."""
+    W = _complex_W_from_linear(model).detach().cpu().numpy()
+    return hashlib.sha1(np.ascontiguousarray(W).tobytes()).hexdigest()[:16]
+
+
+def _h_norm_cache_path(plot_dir, dataset, n_t, n_r, n_epochs, channel_type, n_ms):
+    tag = "-".join(str(int(m)) for m in n_ms)
+    channel = "rayleigh" if channel_type == "geometric_rayleigh" else str(channel_type)
+    name = (
+        f"{dataset}_nt{int(n_t)}_nr{int(n_r)}_ep{int(n_epochs)}_"
+        f"{channel}_nm{tag}_h_norm.npz"
+    )
+    return os.path.join(plot_dir, name)
+
+
+def _h_norm_cache_matches(cached, w_hash, snr_db, phi_iters, num_channels, seed, kappa):
+    """True when a saved ``h_norm`` file was produced by this CLI."""
+    def _get(key):
+        if key not in cached:
+            return None
+        value = cached[key]
+        return value.item() if getattr(value, "shape", ()) == () else value
+    kappa_tag = "none" if kappa is None else f"{float(kappa):g}"
+    return (
+        str(_get("w_hash")) == w_hash
+        and str(_get("eta")) == "sqrt(Nm*Nt*Nr)"
+        and abs(float(_get("snr_db")) - float(snr_db)) < 1e-6
+        and int(_get("phi_iters")) == int(phi_iters)
+        and int(_get("num_channels")) == int(num_channels)
+        and int(_get("seed")) == int(seed)
+        and str(_get("kappa")) == kappa_tag
+    )
+
+
+def _rows_from_h_norm_cache(cached):
+    n_m = np.asarray(cached["n_m"], dtype=np.float64)
+    cols = [
+        cached["h_norm_cos_numerator"], cached["h_norm_cos_numerator_std"],
+        cached["h_norm_frob"], cached["h_norm_frob_std"],
+        cached["acc_cos_numerator"], cached["acc_frob"],
+    ]
+    rows = []
+    for i in range(n_m.size):
+        rows.append((float(n_m[i]), *(float(col[i]) for col in cols)))
+    return rows
+
+
+def _save_h_norm_cache(path, rows, teacher_acc, w_hash, snr_db, phi_iters,
+                       num_channels, seed, kappa):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    np.savez(
+        path,
+        n_m=np.asarray([row[0] for row in rows], dtype=np.float64),
+        h_norm_cos_numerator=np.asarray([row[1] for row in rows], dtype=np.float64),
+        h_norm_cos_numerator_std=np.asarray([row[2] for row in rows], dtype=np.float64),
+        h_norm_frob=np.asarray([row[3] for row in rows], dtype=np.float64),
+        h_norm_frob_std=np.asarray([row[4] for row in rows], dtype=np.float64),
+        acc_cos_numerator=np.asarray([row[5] for row in rows], dtype=np.float64),
+        acc_frob=np.asarray([row[6] for row in rows], dtype=np.float64),
+        teacher_acc=np.float64(teacher_acc),
+        aligned_0p886_nm=(math.sqrt(math.pi) / 2.0)
+        * np.asarray([row[0] for row in rows], dtype=np.float64),
+        w_hash=np.asarray(w_hash),
+        eta=np.asarray("sqrt(Nm*Nt*Nr)"),
+        snr_db=np.float64(snr_db),
+        phi_iters=np.int64(phi_iters),
+        num_channels=np.int64(num_channels),
+        seed=np.int64(seed),
+        kappa=np.asarray("none" if kappa is None else f"{float(kappa):g}"),
+    )
+
+
+def _run_h_norm_report(model, x_te, y_te, teacher_acc, n_ms, device, snr_db,
+                       channel_type, kappa, phi_iters, num_channels, batch_size,
+                       seed, plot_dir, dataset, n_t, n_r, n_epochs, make_plots,
+                       save_plot_files):
+    """Print, and optionally plot, ``||H(phi)||_F`` and accuracy at each ``N_m``."""
+    print("\n=== H(phi) norm and accuracy (Projection and Frobenius) ===")
+    print(f"teacher : {teacher_acc:.2f}%")
+    cache_path = _h_norm_cache_path(
+        plot_dir, dataset, n_t, n_r, n_epochs, channel_type, n_ms,
+    )
+    w_hash = _h_norm_w_hash(model)
+    rows = None
+    if os.path.isfile(cache_path):
+        try:
+            cached = np.load(cache_path, allow_pickle=False)
+            matched = _h_norm_cache_matches(
+                cached, w_hash, snr_db, phi_iters, num_channels, seed, kappa,
+            )
+            if matched:
+                rows = _rows_from_h_norm_cache(cached)
+                teacher_acc = float(np.asarray(cached["teacher_acc"]).item())
+                print(f"  loaded cached H(phi)-norm results: {cache_path}")
+            else:
+                print(f"  cache does not match this CLI, recomputing: {cache_path}")
+        except (KeyError, ValueError, OSError) as exc:
+            print(f"  could not read cache ({exc}); recomputing")
+    if rows is None:
+        rows = evaluate_h_norm_n_m_sweep(
+            model, n_ms, x_te, y_te, device, snr_db, channel_type, kappa, phi_iters,
+            num_channels, batch_size, seed,
+        )
+        _save_h_norm_cache(
+            cache_path, rows, teacher_acc, w_hash, snr_db, phi_iters,
+            num_channels, seed, kappa,
+        )
+        print(f"  saved H(phi)-norm arrays to: {cache_path}")
+    print(
+        "\n     N_m | Projection ||H||_F | std | Frobenius ||H||_F | std"
+        " | Projection acc | Frobenius acc"
+    )
+    for (n_m_value, mean_num, std_num, mean_frob, std_frob,
+         acc_num, acc_frob) in rows:
+        print(
+            f"{n_m_value:8g} | {mean_num:21.6e} | {std_num:12.6e} | "
+            f"{mean_frob:16.6e} | {std_frob:12.6e} | "
+            f"{acc_num:11.2f}% | {acc_frob:8.2f}%"
+        )
+    if not make_plots:
+        return rows
+    plot_path = (
+        os.path.join(
+            plot_dir,
+            f"{dataset}_wl_nt{n_t}_nr{n_r}_epochs{n_epochs}_h_norm.png",
+        )
+        if save_plot_files else None
+    )
+    plot_h_norm_vs_nm(
+        [row[0] for row in rows],
+        [row[1] for row in rows],
+        [row[3] for row in rows],
+        [row[5] for row in rows],
+        [row[6] for row in rows],
+        teacher_acc,
+        path=plot_path,
+    )
+    return rows
+
+
 def plot_n_m_sweep(n_ms, teacher_acc, wireless_accs, airfc_accs, path=None):
     """Show or optionally save accuracy vs N_m."""
     plt = _matplotlib_pyplot()
@@ -3866,7 +4263,7 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
              phi_cosine=False, phi_cosine_s=False, phi_cos_numerator=False,
              ls=False, phi_spectral=False,
              phi_frob=False, phi_weighted=False, eta=None, phi_hist=None,
-             opt_batch=1, w_frob2_sweep=None):
+             opt_batch=1, w_frob2_sweep=None, h_norm=False):
     """Train (or load) the teacher net and return (test_acc, wireless_acc, simnet_acc).
 
     When `load_only=True`, skip training and load a saved checkpoint from
@@ -3891,6 +4288,10 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
     to `n_m`). `phi_iters` is wireless RIS GD iters; `airfc_phi_iters` is AirFC
     AO outer iters (defaults to `phi_iters`). `n_m_sweep`
     evaluates both methods at each shared N_m.
+    ``h_norm=True`` replaces that accuracy sweep (or the single-point wireless
+    eval, when ``n_m_sweep`` is omitted) with a two-panel figure: raw
+    ``||H2 diag(phi) H1||_F`` for cosine-numerator and Frobenius phi, and
+    wireless accuracy for those same phi choices.
     `num_channels` sizes the training RIS pool; `num_channels_test` sizes the
     eval / wireless / sweep pools (separate realizations).
     Accuracies that are not requested are returned as None.
@@ -3915,6 +4316,18 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
     run_airfc = bool(airfc) and intermediate == "linear"
     if airfc and intermediate != "linear":
         print(f"  AirFC skipped (--inter {intermediate}; requires --inter linear)")
+    if h_norm and mse:
+        raise ValueError("--h_norm cannot be combined with --mse")
+    if h_norm and w_frob2_sweep:
+        raise ValueError("--h_norm cannot be combined with --w_frob2_sweep")
+    if h_norm and (simnet_only or intermediate == "sim"):
+        raise ValueError("--h_norm needs the digital teacher "
+                         "(not --simnet_only or --inter sim)")
+    if h_norm and (kappa_sweep is not None or snr_sweep is not None):
+        raise ValueError("--h_norm does not combine with --kappa_sweep or "
+                         "--snr_sweep; pass --n_m_sweep")
+    if h_norm and phi_hist is not None:
+        raise ValueError("--h_norm cannot be combined with --phi_hist")
     if simnet_only:
         if wireless:
             raise ValueError("--simnet_only cannot be combined with --wireless "
@@ -4489,6 +4902,12 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
             channel_type, kappa, phi_iters, num_channels_test, eta, opt_batch,
             phi_weighted, make_plots, n_m_sweep,
         )
+    elif n_m_sweep is not None and h_norm:
+        _run_h_norm_report(
+            model, x_te, y_te, acc, n_m_sweep, device, snr_db, channel_type, kappa,
+            phi_iters, num_channels_test, batch_size, seed, plot_dir, dataset,
+            n_t, n_r, n_epochs, make_plots, save_plot_files,
+        )
     elif n_m_sweep is not None:
         print("\n=== N_m sweep (teacher vs wireless RIS) ===")
         sweep_results = evaluate_n_m_sweep(
@@ -4549,11 +4968,19 @@ def run_once(n_t=DEFAULT_N_T, n_r=DEFAULT_N_R, n_m=DEFAULT_N_M,
                     model.n_t, model.n_r, path=h_plot_path,
                 )
 
+    if h_norm and n_m_sweep is None:
+        _run_h_norm_report(
+            model, x_te, y_te, acc, [n_m], device, snr_db, channel_type, kappa,
+            phi_iters, num_channels_test, batch_size, seed, plot_dir, dataset,
+            n_t, n_r, n_epochs, make_plots, save_plot_files,
+        )
+
     if (
         (wireless or run_airfc)
         and kappa_sweep is None
         and snr_sweep is None
         and n_m_sweep is None
+        and not h_norm
     ):
         if wireless:
             use_numerator = bool(phi_cos_numerator) and not phi_spectral and not phi_frob
@@ -5174,10 +5601,11 @@ if __name__ == "__main__":
                              "over the test channel pool (one phi per H1,H2). "
                              "Bare --phi_hist is element 1. Skips the image eval.")
     parser.add_argument("--eta", type=float, default=None,
-                        help="With --phi_frob, divide H by this value in the loss "
-                             "and at the decoder (Hs is divided before noise). "
-                             "Default sqrt(N_t N_r N_m). --eta 1 leaves H unscaled. "
-                             "Ignored unless --phi_frob is set.")
+                        help="Divide H by this value for --phi_frob (loss and decoder). "
+                             "Default sqrt(N_m N_t N_r). --eta 1 leaves H unscaled. "
+                             "--phi_cos_numerator ignores this unless set: its decoder "
+                             "receives (H/(0.886*N_m))*||W||. Phi-frob prints a flag "
+                             "when ||W||_F > 0.886*N_m/eta.")
     parser.add_argument("--phi_weighted", type=str, nargs="?", const="true",
                         default="false", choices=["true", "false"],
                         help="With --phi_frob, weight the Frobenius error by "
@@ -5220,6 +5648,15 @@ if __name__ == "__main__":
              "--w_frob2_sweep picks five targets around "
              "(pi/4) N_m/(N_t N_r). Or pass 1,4,13.7,30.",
     )
+    parser.add_argument("--h_norm", type=str, nargs="?", const="true",
+                        default="false", choices=["true", "false"],
+                        help="Two-panel N_m figure for --phi_cos_numerator and --phi_frob: "
+                             "unnormalized ||H2 diag(phi) H1||_F (plus 0.886 N_m) and "
+                             "wireless test accuracy. Frobenius phi is fit to H/eta; "
+                             "the plotted norm is not divided by eta. Same channels "
+                             "for both phi choices. With --n_m_sweep, replaces the "
+                             "accuracy sweep. Without a sweep, reports --n_m. "
+                             "Bare --h_norm means true.")
     parser.add_argument("--n_m_sweep", type=str, nargs="?", const="auto", default=None,
                         help="N_m sweep for wireless and AirFC (same N_m each point). "
                              "--phi_cosine uses operator cosine(vec(W), vec(H)); "
@@ -5227,6 +5664,8 @@ if __name__ == "__main__":
                              "With --phi_frob, also plots E||H||_F^2 and N_t N_r N_m vs N_m. "
                              "With --mse, switches to synthesis-NMSE vs N_m at fixed "
                              "--kappa / --channel_type (skips accuracy). "
+                             "With --h_norm, two panels: ||H(phi)||_F and accuracy vs N_m "
+                             "for cos-numerator and phi-frob. "
                              "Pass no value/auto for 16,32,64,128, or comma-separated ints.")
     parser.add_argument("--model", type=str, default=None,
                         help="Explicit path to a checkpoint (overrides model_dir default)")
@@ -5251,6 +5690,7 @@ if __name__ == "__main__":
     phi_frob = args.phi_frob == "true" or phi_weighted   # --phi_weighted implies --phi_frob
     mse = args.mse == "true"
     ls = args.ls == "true"
+    h_norm = args.h_norm == "true"
     compare_teachers = args.compare_teachers == "true"
     compare_e2e = args.compare_e2e == "true"
     intermediate = normalize_intermediate(args.inter)
@@ -5355,6 +5795,7 @@ if __name__ == "__main__":
     print(f"Mid BN+Dropout: {mid_bn}")
     print(f"Wireless RIS path: {wireless}")
     print(f"MSE kappa sweep: {mse}" + (f" (ls={ls})" if mse else ""))
+    print(f"H(phi) norm: {h_norm}")
     print(f"AirFC path: {airfc}"
           + ("" if (not airfc or intermediate == "linear")
              else f" (skipped: needs --inter linear, got {intermediate})"))
@@ -5397,6 +5838,9 @@ if __name__ == "__main__":
 
     plot_dir = _DEFAULT_PLOT_DIR
     model_dir = _DEFAULT_MODEL_DIR
+
+    if h_norm and compare_teachers:
+        raise ValueError("--h_norm cannot be combined with --compare_teachers")
 
     if compare_teachers:
         run_compare_teachers(
@@ -5441,7 +5885,7 @@ if __name__ == "__main__":
             phi_spectral=phi_spectral,
             phi_frob=phi_frob, phi_weighted=phi_weighted, eta=args.eta,
             phi_hist=args.phi_hist, opt_batch=args.opt_batch,
-            w_frob2_sweep=w_frob2_sweep,
+            w_frob2_sweep=w_frob2_sweep, h_norm=h_norm,
         )
         if wireless_acc is not None:
             print(f"wireless acc : {wireless_acc:.2f}%")
